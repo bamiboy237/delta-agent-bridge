@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "delta-agent-bridge"
+version = "0.2.0"
+description = "Bidirectional Delta thread and worktree bridge for Antigravity, Codex CLI, Zed, ChatGPT Dots, and MCP coding agents."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+delta-agent = "delta_bridge.installer:main"
+delta-mcp = "delta_bridge.mcp_server:main"

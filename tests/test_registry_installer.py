@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from delta_bridge.installer import install_agent, is_agent_installed, uninstall_agent
+from delta_bridge.installer import (
+    default_selected_agents,
+    install_agent,
+    is_agent_installed,
+    run_update,
+    uninstall_agent,
+)
 from delta_bridge.registry import all_agents, detect_agents, register_custom_agent
 
 
@@ -88,6 +96,67 @@ class TestRegistryInstaller(unittest.TestCase):
         doc = json.loads(custom_cfg.read_text(encoding="utf-8"))
         self.assertIn("existing", doc["servers"])
         self.assertIn("delta", doc["servers"])
+
+    def test_antigravity_backup_goes_to_data_dir_not_plugins_dir(self) -> None:
+        plugins_dir = self.home / ".gemini" / "config" / "plugins"
+        old_delta = plugins_dir / "delta"
+        old_delta.mkdir(parents=True)
+        (old_delta / "marker.txt").write_text("old", encoding="utf-8")
+
+        spec = next(a for a in all_agents(home=self.home) if a.name == "antigravity")
+        install_agent(spec, home=self.home)
+
+        self.assertTrue(old_delta.is_symlink())
+        siblings = [p.name for p in plugins_dir.iterdir()]
+        self.assertEqual(siblings, ["delta"])
+        backups = list((Path(os.environ["DELTA_BRIDGE_DATA"]) / "backups").glob("delta-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((backups[0] / "marker.txt").read_text(encoding="utf-8"), "old")
+
+    def test_default_selected_agents_excludes_claude_and_chatgpt_dots(self) -> None:
+        detected = [
+            {"name": "antigravity", "detected": True},
+            {"name": "codex", "detected": True},
+            {"name": "zed", "detected": True},
+            {"name": "claude-code", "detected": True},
+            {"name": "chatgpt-dots", "detected": True},
+            {"name": "cursor", "detected": False},
+        ]
+        self.assertEqual(default_selected_agents(detected), ["antigravity", "codex", "zed"])
+
+    def test_install_sh_end_to_end_and_update(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        # Copy install.sh into a standalone temp dir so it exercises the git clone path
+        standalone = Path(self.tmp.name) / "standalone"
+        standalone.mkdir()
+        script_copy = standalone / "install.sh"
+        shutil.copy2(repo_root / "install.sh", script_copy)
+
+        share_dir = Path(self.tmp.name) / "share" / "delta-agent-bridge"
+        env = dict(os.environ)
+        env["HOME"] = str(self.home)
+        env["DELTA_AGENT_BRIDGE_REPO"] = str(repo_root)
+        env["DELTA_AGENT_BRIDGE_HOME"] = str(share_dir)
+
+        proc = subprocess.run(
+            ["sh", str(script_copy), "antigravity", "--yes", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertTrue((self.home / ".local" / "bin" / "delta-agent").is_symlink())
+        self.assertTrue((self.home / ".gemini" / "config" / "plugins" / "delta").is_symlink())
+        self.assertEqual(
+            (self.home / ".gemini" / "config" / "plugins" / "delta").resolve(),
+            share_dir.resolve(),
+        )
+
+        # Test run_update against the cloned checkout
+        upd = run_update(target_dir=share_dir)
+        self.assertFalse(upd["updated"])
+        self.assertEqual(upd["before"], upd["after"])
 
 
 if __name__ == "__main__":

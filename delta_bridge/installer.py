@@ -1,4 +1,4 @@
-"""skills.sh-style CLI (`detect`, `install`, `uninstall`, `register`, `doctor`, `watch-zed`)."""
+"""skills.sh-style CLI (`detect`, `install`, `uninstall`, `register`, `doctor`, `update`, `watch-zed`)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,7 +19,7 @@ from adapters.zed.reader import default_zed_db_path, find_zstd_bin
 from adapters.zed.watcher import run_zed_watcher
 
 from .cli import DeltaError, check_contract, find_delta_bin, org_list
-from .config import load_global_config
+from .config import data_dir, load_global_config
 from .registry import AgentSpec, all_agents, detect_agents, register_custom_agent
 from .state import atomic_write_json, is_pid_alive, list_sessions
 
@@ -218,10 +219,14 @@ def _ensure_symlink(link_path: Path, target: Path, *, backup: bool = True) -> No
         link_path.unlink()
     elif link_path.exists():
         if backup:
-            backup_path = link_path.with_name(f".{link_path.name}.backup")
-            if backup_path.exists():
-                shutil.rmtree(backup_path) if backup_path.is_dir() else backup_path.unlink()
-            link_path.rename(backup_path)
+            backup_dir = data_dir() / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_path = backup_dir / f"{link_path.name}-{int(time.time())}"
+            suffix = 1
+            while backup_path.exists():
+                backup_path = backup_dir / f"{link_path.name}-{int(time.time())}-{suffix}"
+                suffix += 1
+            shutil.move(str(link_path), str(backup_path))
         else:
             shutil.rmtree(link_path) if link_path.is_dir() else link_path.unlink()
     link_path.symlink_to(target)
@@ -451,6 +456,146 @@ def run_doctor(*, home: Optional[Path] = None) -> Dict[str, Any]:
     return report
 
 
+def default_selected_agents(detected_items: List[Dict[str, Any]]) -> List[str]:
+    """Return agent names pre-selected by default from `detect_agents()` results."""
+    excluded = {"claude-code", "chatgpt-dots"}
+    return [
+        str(item["name"])
+        for item in detected_items
+        if item.get("detected") and item.get("name") not in excluded
+    ]
+
+
+def _pick_agents_interactive(
+    detected_items: List[Dict[str, Any]],
+    default_names: List[str],
+) -> List[str]:
+    """Interactive checkbox selector using termios/tty with numbered-list fallback."""
+    candidates = [item for item in detected_items if item.get("detected")]
+    if not candidates:
+        return []
+    selected = {name in default_names for name in (str(c["name"]) for c in candidates)}
+    checked = [str(c["name"]) in set(default_names) for c in candidates]
+    del selected
+
+    try:
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old_attrs = termios.tcgetattr(fd)
+    except Exception:
+        return _pick_agents_numbered_fallback(candidates, checked)
+
+    cursor = 0
+    lines_drawn = 0
+
+    def _render() -> None:
+        nonlocal lines_drawn
+        if lines_drawn:
+            sys.stdout.write(f"\x1b[{lines_drawn}A\r")
+        out_lines = ["Select agents to connect (Up/Down move, Space toggle, a all, Enter confirm, q cancel):"]
+        for idx, item in enumerate(candidates):
+            arrow = ">" if idx == cursor else " "
+            box = "[x]" if checked[idx] else "[ ]"
+            state = "installed" if item.get("installed") else "detected"
+            note = f" - {item['note']}" if item.get("note") else ""
+            out_lines.append(f" {arrow} {box} {item['name']:14s} ({item['tier']}, {state}){note}")
+        for line in out_lines:
+            sys.stdout.write("\x1b[2K" + line + "\n")
+        sys.stdout.flush()
+        lines_drawn = len(out_lines)
+
+    try:
+        tty.setraw(fd)
+        _render()
+        while True:
+            ch = sys.stdin.read(1)
+            if ch in ("\r", "\n"):
+                break
+            if ch in ("q", "Q", "\x03"):
+                return []
+            if ch == " ":
+                checked[cursor] = not checked[cursor]
+            elif ch in ("a", "A"):
+                target = not all(checked)
+                checked = [target for _ in checked]
+            elif ch in ("j", "J"):
+                cursor = (cursor + 1) % len(candidates)
+            elif ch in ("k", "K"):
+                cursor = (cursor - 1) % len(candidates)
+            elif ch == "\x1b":
+                seq = sys.stdin.read(2)
+                if seq == "[A":
+                    cursor = (cursor - 1) % len(candidates)
+                elif seq == "[B":
+                    cursor = (cursor + 1) % len(candidates)
+            _render()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+
+    return [str(candidates[i]["name"]) for i, on in enumerate(checked) if on]
+
+
+def _pick_agents_numbered_fallback(
+    candidates: List[Dict[str, Any]],
+    checked: List[bool],
+) -> List[str]:
+    while True:
+        print("\nDetected agents:")
+        for idx, item in enumerate(candidates, 1):
+            box = "[x]" if checked[idx - 1] else "[ ]"
+            print(f"  {idx}. {box} {item['name']:14s} ({item['tier']})")
+        raw = input("Enter numbers to toggle (e.g. 1,3), 'q' to cancel, or Enter to install: ").strip()
+        if raw.lower() in ("q", "quit"):
+            return []
+        if not raw:
+            return [str(candidates[i]["name"]) for i, on in enumerate(checked) if on]
+        for token in raw.split(","):
+            token = token.strip()
+            if token.isdigit():
+                pos = int(token) - 1
+                if 0 <= pos < len(checked):
+                    checked[pos] = not checked[pos]
+
+
+def run_update(*, target_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Fast-forward update the delta-agent-bridge repository via git."""
+    root = target_dir or repo_root()
+    if not (root / ".git").exists():
+        raise DeltaError(f"{root} is not a git checkout; update manually or re-run install.sh.")
+    before = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    pull = subprocess.run(
+        ["git", "-C", str(root), "pull", "--ff-only"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if pull.returncode != 0:
+        detail = pull.stderr.strip() or pull.stdout.strip() or f"exit {pull.returncode}"
+        raise DeltaError(f"git pull failed: {detail}")
+    after = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return {
+        "repo": str(root),
+        "before": before,
+        "after": after,
+        "updated": before != after,
+        "output": pull.stdout.strip(),
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="delta-agent", description="Discover, install, and manage Delta agent integrations.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -486,6 +631,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_doc = sub.add_parser("doctor", help="Verify Delta CLI, contract, orgs, zstd, and installed agents")
     p_doc.add_argument("--json", action="store_true")
 
+    p_upd = sub.add_parser("update", help="Update delta-agent-bridge via git pull --ff-only")
+    p_upd.add_argument("--json", action="store_true")
+
     p_zed = sub.add_parser("watch-zed", help="Run read-only Zed threads.db watcher")
     p_zed.add_argument("--once", action="store_true", help="Sync once and exit")
     p_zed.add_argument("--poll-seconds", type=float, default=3.0)
@@ -500,8 +648,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps({"agents": items}, indent=2))
         else:
             for item in items:
-                status = "installed" if item["installed"] else ("detected" if item["detected"] else "not found")
-                print(f"{item['name']:14s} [{item['tier']:14s}] {status:10s} ({item['reason']})")
+                tag = "[installed]" if item["installed"] else ("[detected]" if item["detected"] else "[not found]")
+                print(f"{item['name']:14s} {tag:12s} {item['tier']:15s} {item['reason']}")
         return 0
 
     if args.command == "install":
@@ -514,17 +662,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return 2
                 targets.append(catalog[name])
         else:
-            detected_names = {
-                item["name"]
-                for item in detect_agents(home=home, installed_checker=lambda s: is_agent_installed(s, home=home))
-                if item["detected"]
-            }
-            targets = [catalog[n] for n in catalog if n in detected_names]
-            if not args.all and not args.yes and sys.stdin.isatty() and targets:
-                print("Detected agents:", ", ".join(t.name for t in targets))
-                ans = input("Install Delta bridge for all detected agents? [Y/n] ").strip().lower()
-                if ans in ("n", "no"):
+            detected_items = detect_agents(home=home, installed_checker=lambda s: is_agent_installed(s, home=home))
+            if args.all:
+                selected_names = [str(item["name"]) for item in detected_items if item.get("detected")]
+            elif not args.yes and sys.stdin.isatty():
+                selected_names = _pick_agents_interactive(detected_items, default_selected_agents(detected_items))
+                if not selected_names:
+                    print("Cancelled; nothing changed.")
                     return 0
+            else:
+                selected_names = default_selected_agents(detected_items)
+            targets = [catalog[n] for n in selected_names if n in catalog]
 
         cli_link = install_cli_symlink(home=home, dry_run=args.dry_run)
         results = [
@@ -535,9 +683,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
-            print(f"CLI linked at {cli_link}")
+            prefix = "[dry-run] " if args.dry_run else ""
+            print(f"{prefix}CLI: {cli_link}")
             for r in results:
-                print(f"- {r['agent']}: {', '.join(r['actions'])}")
+                print(f"  + {r['agent']:14s} {', '.join(r['actions'])}")
+            print("Run `delta-agent doctor` to verify Delta CLI, org, and agent status.")
         return 0
 
     if args.command == "uninstall":
@@ -552,7 +702,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             for r in results:
                 if r["actions"]:
-                    print(f"- {r['agent']}: {', '.join(r['actions'])}")
+                    print(f"  - {r['agent']:14s} {', '.join(r['actions'])}")
         return 0
 
     if args.command == "register":
@@ -577,15 +727,38 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.json:
             print(json.dumps(rep, indent=2))
         else:
-            print(f"Delta CLI: {rep.get('delta_bin') or rep.get('delta_error')}")
+            delta_tag = "[ok]" if rep.get("delta_bin") else "[missing]"
+            print(f"Delta CLI:  {delta_tag:9s} {rep.get('delta_bin') or rep.get('delta_error')}")
             if "contract" in rep:
-                print(f"Contract: min={rep['contract']['min']} max={rep['contract']['max']}")
+                print(f"Contract:   [ok]      min={rep['contract']['min']} max={rep['contract']['max']}")
             if rep.get("current_organization"):
                 org = rep["current_organization"]
-                print(f"Current org: {org.get('name')} ({org.get('id')})")
-            print(f"Zstd: {rep.get('zstd_bin') or 'missing'}")
-            print(f"Zed DB: {rep.get('zed_db_path') or 'not found'}")
+                print(f"Org:        [ok]      {org.get('name')} ({org.get('id')})")
+            elif rep.get("org_error"):
+                print(f"Org:        [missing] {rep['org_error']}")
+            zstd_tag = "[ok]" if rep.get("zstd_bin") else "[missing]"
+            print(f"Zstd:       {zstd_tag:9s} {rep.get('zstd_bin') or 'not found (needed for Zed zstd blobs)'}")
+            zed_tag = "[ok]" if rep.get("zed_db_path") else "[missing]"
+            print(f"Zed DB:     {zed_tag:9s} {rep.get('zed_db_path') or 'not found'}")
+            installed_names = [a["name"] for a in rep.get("agents", []) if a.get("installed")]
+            print(f"Installed:  {', '.join(installed_names) if installed_names else 'none'}")
         return 0 if rep.get("ok") else 1
+
+    if args.command == "update":
+        try:
+            res = run_update()
+        except DeltaError as exc:
+            if args.json:
+                print(json.dumps({"error": str(exc)}, indent=2))
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            status = f"updated {res['before']} -> {res['after']}" if res["updated"] else f"up to date ({res['after']})"
+            print(f"delta-agent-bridge: {status}")
+        return 0
 
     if args.command == "watch-zed":
         return run_zed_watcher(

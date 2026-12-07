@@ -276,7 +276,7 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
             tc_id = str(tc.get("id") or "")
             if tc_name in _EDIT_TOOLS and tc_id:
                 _spawn_capture_async("start", state=state, tool_call_id=tc_id, ts_ms=int(time.time() * 1000))
-        return {}
+        return {"decision": "ask"}
 
     if event == "PostToolUse":
         tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}

@@ -136,6 +136,19 @@ class TestAntigravityAdapter(unittest.TestCase):
             # Stop on clean session
             self.assertGreater(len(list_pending_files(key)), 0)
 
+    def test_hooks_json_omits_pre_tool_use_and_matches_schema(self) -> None:
+        hooks_path = Path(__file__).resolve().parent.parent / "hooks.json"
+        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        spec = data["delta-bridge"]
+        self.assertNotIn("PreToolUse", spec)
+        for flat_event in ("SessionStart", "PreInvocation", "PostInvocation", "Stop"):
+            self.assertIn(flat_event, spec)
+            self.assertIsInstance(spec[flat_event], list)
+            self.assertIn("command", spec[flat_event][0])
+        self.assertIn("PostToolUse", spec)
+        self.assertIn("matcher", spec["PostToolUse"][0])
+        self.assertIn("hooks", spec["PostToolUse"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
