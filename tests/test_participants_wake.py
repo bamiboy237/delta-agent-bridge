@@ -293,6 +293,23 @@ class TestParticipantsWake(unittest.TestCase):
             "register_participant",
             {"thread": "thread_1", "source": "codex", "model": "gpt-5.4", "session_id": "cx-mcp-1"},
         )
+        # Default wait=False starts wake asynchronously and returns immediately
+        with patch("delta_bridge.mcp_server.threading.Thread") as thread_cls:
+            async_ping = self._call_mcp(
+                "ping_agent",
+                {
+                    "thread": "thread_1",
+                    "target": "codex",
+                    "message": "Check parser tests async",
+                    "source": "antigravity",
+                },
+            )
+        self.assertEqual(async_ping["target"], "codex")
+        self.assertEqual(async_ping["wake"]["status"], "wake_started")
+        self.assertEqual(async_ping["wake"]["wake_mode"], "worktree_edit")
+        thread_cls.return_value.start.assert_called_once()
+
+        # Explicit wait=True runs headless wake synchronously
         with patch("delta_bridge.wake.run_headless_wake", return_value="Checked from Codex"):
             ping_res = self._call_mcp(
                 "ping_agent",
@@ -301,6 +318,7 @@ class TestParticipantsWake(unittest.TestCase):
                     "target": "codex",
                     "message": "Check parser tests",
                     "source": "antigravity",
+                    "wait": True,
                 },
             )
         self.assertEqual(ping_res["target"], "codex")

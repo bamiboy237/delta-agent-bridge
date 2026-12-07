@@ -12,6 +12,7 @@ from delta_bridge.cli import (
     DeltaCliError,
     DeltaError,
     check_contract,
+    extract_next_sequence,
     org_list,
     org_switch,
     thread_create,
@@ -109,6 +110,13 @@ class TestCli(unittest.TestCase):
             )
         self.assertTrue(ctx.exception.retryable)
         self.assertEqual(ctx.exception.retry_after_ms, 10)
+
+    def test_extract_next_sequence(self) -> None:
+        self.assertEqual(extract_next_sequence({"producer": {"next_sequence": 939}}), 939)
+        self.assertEqual(extract_next_sequence({"next_sequence": 12}), 12)
+        self.assertEqual(extract_next_sequence({"producer": {"next_sequence": 0}}), 1)
+        self.assertEqual(extract_next_sequence({}), 1)
+        self.assertEqual(extract_next_sequence(None), 1)
 
 
 if __name__ == "__main__":

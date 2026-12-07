@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .cli import DeltaError, thread_append, thread_send, thread_status
+from .cli import DeltaError, extract_next_sequence, thread_append, thread_send, thread_status
 from .participants import (
     DEFAULT_MAX_HOPS,
     claim_wake_dispatch,
@@ -20,7 +20,7 @@ from .participants import (
     get_participant,
     list_participants,
 )
-from .state import append_inbox_entry
+from .state import append_inbox_entry, update_session
 
 
 def find_harness_bin(binary_name: str) -> Optional[str]:
@@ -306,7 +306,7 @@ def wake_participant(
     valid_cwd = cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None
 
     st = thread_status(thread_id, source=source, external_id=ext_id, cwd=valid_cwd)
-    seq = int(st.get("next_sequence") or 1)
+    seq = extract_next_sequence(st)
     envelope = {
         "schemaVersion": 1,
         "sequence": seq,
@@ -325,6 +325,9 @@ def wake_participant(
         acknowledge="local",
         cwd=valid_cwd,
     )
+    if isinstance(session_key, str) and session_key:
+        next_val = seq + 1
+        update_session(session_key, lambda s: setattr(s, "next_sequence", max(int(s.next_sequence), next_val)))
     return {
         "status": "replied",
         "handle": canonical_handle,

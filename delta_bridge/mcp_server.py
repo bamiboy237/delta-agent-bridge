@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -16,6 +17,7 @@ from .bridge import ensure_bridge_running, stop_bridge
 from .cli import (
     DeltaCliError,
     DeltaError,
+    extract_next_sequence,
     org_list,
     org_switch,
     resolve_git_root,
@@ -33,6 +35,8 @@ from .cli import (
 from .config import load_global_config, resolve_organization, save_repo_policy
 from .outbox import delete_confirmed_files, enqueue_update, list_pending_files, pending_count
 from .participants import (
+    DEFAULT_MAX_HOPS,
+    claim_wake_dispatch,
     default_handle_for_source,
     extract_ping_meta,
     format_ping_marker,
@@ -1120,8 +1124,7 @@ def handle_join_thread(args: Dict[str, Any]) -> Any:
         external_id=sess.external_id,
         cwd=cwd or sess.cwd,
     )
-    next_seq = status_info.get("next_sequence")
-    start_seq = int(next_seq) if isinstance(next_seq, int) and next_seq >= 1 else 1
+    start_seq = extract_next_sequence(status_info)
 
     # Clean mode transition: stop old bridge so old mount flushes and releases.
     stop_bridge(sess.session_key, wait_seconds=10.0)
@@ -1146,6 +1149,9 @@ def handle_join_thread(args: Dict[str, Any]) -> Any:
         s.share_link = thread_input
         s.next_sequence = start_seq
         s.active_turn_seq = None
+        s.fenced_turns = []
+        s.superseded_turns = []
+        s.idle_emitted_turns = []
         s.mounted_dir = None
         s.checkouts = []
         s.last_error = None
@@ -1322,7 +1328,7 @@ def handle_post_thread_update(args: Dict[str, Any]) -> Any:
         thread_ref = _resolve_thread_id(_validate_nonempty_str(thread_arg, "thread"), cwd=cwd)
         ext_id = sess.external_id if sess else f"{source}-{int(time.time())}"
         st = thread_status(thread_ref, source=source, external_id=ext_id, cwd=cwd)
-        seq = int(st.get("next_sequence") or 1)
+        seq = extract_next_sequence(st)
         update = {
             "sessionUpdate": "user_message" if role == "user" else "agent_message",
             "messageId": f"{source}:{int(time.time() * 1000)}",
@@ -1338,6 +1344,12 @@ def handle_post_thread_update(args: Dict[str, Any]) -> Any:
             acknowledge="local",
             cwd=cwd,
         )
+        if sess is not None and sess.thread_id == thread_ref:
+            next_val = seq + 1
+            update_session(
+                sess.session_key,
+                lambda s: setattr(s, "next_sequence", max(int(s.next_sequence), next_val)),
+            )
         return {"thread_id": thread_ref, "sequence": seq, "receipt": raw_out.strip()}
 
     if sess is None:
@@ -1471,6 +1483,7 @@ def handle_ping_agent(args: Dict[str, Any]) -> Any:
     target = _validate_nonempty_str(args.get("target"), "target").lstrip("@").strip().lower()
     message = _validate_nonempty_str(args.get("message"), "message")
     wake_now = _validate_bool(args.get("wake_now", True), "wake_now")
+    wait_for_reply = _validate_bool(args.get("wait", False), "wait")
     thread_id, sess, cwd = _resolve_target_thread(args)
     sender_source, sender_producer = _default_identity(args, sess)
     sender_handle = default_handle_for_source(sender_source)
@@ -1499,7 +1512,7 @@ def handle_ping_agent(args: Dict[str, Any]) -> Any:
     marked_body = f"{body.rstrip()}\n\n{format_ping_marker(hop, sender_handle)}"
     ext_id = sess.external_id if sess else f"{sender_source}-ping-{int(time.time())}"
     st = thread_status(thread_id, source=sender_source, external_id=ext_id, cwd=cwd)
-    seq = int(st.get("next_sequence") or 1)
+    seq = extract_next_sequence(st)
     msg_id = f"{sender_source}:ping:{int(time.time() * 1000)}"
     envelope = {
         "schemaVersion": 1,
@@ -1519,18 +1532,61 @@ def handle_ping_agent(args: Dict[str, Any]) -> Any:
         acknowledge="local",
         cwd=cwd,
     )
+    if sess is not None and sess.thread_id == thread_id:
+        next_val = seq + 1
+        update_session(
+            sess.session_key,
+            lambda s: setattr(s, "next_sequence", max(int(s.next_sequence), next_val)),
+        )
+
     wake_res = {"status": "posted_only", "handle": canonical_target}
     if wake_now and participant is not None:
-        wake_res = wake_participant(
-            thread_id,
-            canonical_target,
-            sender_label=sender_producer,
-            sender_handle=sender_handle,
-            message_text=body,
-            message_id=msg_id,
-            hop=hop,
-            from_thread=sess.thread_id if sess else thread_id,
-        )
+        if not wait_for_reply and participant.get("wake_capable"):
+            if sender_handle == canonical_target:
+                wake_res = {"status": "skipped", "handle": canonical_target, "reason": "self_mention"}
+            else:
+                claimed, reason = claim_wake_dispatch(thread_id, msg_id, canonical_target, hop=hop)
+                if not claimed:
+                    wake_res = {"status": "skipped", "handle": canonical_target, "reason": reason}
+                else:
+                    reg = list_participants(thread_id)
+                    from_tid = sess.thread_id if sess else thread_id
+
+                    def _bg_wake() -> None:
+                        try:
+                            wake_participant(
+                                thread_id,
+                                canonical_target,
+                                sender_label=sender_producer,
+                                sender_handle=sender_handle,
+                                message_text=body,
+                                message_id=msg_id,
+                                hop=hop,
+                                from_thread=from_tid,
+                                force=True,
+                            )
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_bg_wake, daemon=True).start()
+                    wake_res = {
+                        "status": "wake_started",
+                        "handle": canonical_target,
+                        "hop": hop + 1,
+                        "wake_mode": str(reg.get("wake_mode") or "read_only"),
+                        "max_hops": int(reg.get("max_hops") or DEFAULT_MAX_HOPS),
+                    }
+        else:
+            wake_res = wake_participant(
+                thread_id,
+                canonical_target,
+                sender_label=sender_producer,
+                sender_handle=sender_handle,
+                message_text=body,
+                message_id=msg_id,
+                hop=hop,
+                from_thread=sess.thread_id if sess else thread_id,
+            )
     elif wake_now and participant is None:
         wake_res = {
             "status": "not_registered",
@@ -1984,6 +2040,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "message": {"type": "string"},
                 "thread": {"type": "string"},
                 "wake_now": {"type": "boolean", "default": True},
+                "wait": {"type": "boolean", "default": False},
                 "source": {"type": "string"},
                 "producer_name": {"type": "string"},
                 **_session_props(),

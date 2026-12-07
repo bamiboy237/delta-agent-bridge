@@ -115,12 +115,19 @@ if clean_args[:2] == ["thread", "create"]:
 
 if clean_args[:2] == ["thread", "status"]:
     target = clean_args[2]
+    src = clean_args[clean_args.index("--source") + 1] if "--source" in clean_args else "unknown"
+    ext = clean_args[clean_args.index("--external-id") + 1] if "--external-id" in clean_args else "ext"
     next_seq = 1
     for t in st["threads"].values():
         if t.get("thread_id") == target or t.get("reference") == target:
             next_seq = t.get("next_sequence", 1)
             break
-    out({"thread_id": target, "next_sequence": next_seq, "upload": {"state": "uploaded"}})
+    out({
+        "operation": "status",
+        "thread_id": target,
+        "producer": {"source": src, "external_id": ext, "next_sequence": next_seq},
+        "upload": {"state": "uploaded"},
+    })
     sys.exit(0)
 
 if clean_args[:2] == ["thread", "append"]:

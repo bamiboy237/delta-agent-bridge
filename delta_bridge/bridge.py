@@ -16,6 +16,7 @@ from .cli import (
     DeltaCliError,
     DeltaError,
     check_contract,
+    extract_next_sequence,
     find_delta_bin,
     thread_append,
     thread_create,
@@ -227,6 +228,20 @@ class BridgeCoordinator:
                 except DeltaError as exc:
                     update_session(self.session_key, lambda s: setattr(s, "last_error", str(exc)))
                     self.log(f"joined mount error: {exc}")
+                try:
+                    st = thread_status(
+                        state.thread_id or target,
+                        source=state.source,
+                        external_id=state.external_id,
+                        cwd=state.cwd,
+                    )
+                    srv_seq = extract_next_sequence(st)
+                    update_session(
+                        self.session_key,
+                        lambda s: setattr(s, "next_sequence", max(int(s.next_sequence), srv_seq)),
+                    )
+                except DeltaError:
+                    pass
             return load_session(self.session_key)
 
         # Recorded mode: check repo policy first.

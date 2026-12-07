@@ -353,6 +353,21 @@ def thread_create(
     return res
 
 
+def extract_next_sequence(status_info: Any) -> int:
+    """Return `producer.next_sequence` (or top-level `next_sequence`) from `thread status`, defaulting to 1."""
+    if not isinstance(status_info, dict):
+        return 1
+    producer = status_info.get("producer")
+    if isinstance(producer, dict):
+        nested = producer.get("next_sequence")
+        if type(nested) is int and nested >= 1:
+            return nested
+    top = status_info.get("next_sequence")
+    if type(top) is int and top >= 1:
+        return top
+    return 1
+
+
 def thread_status(
     thread: str,
     *,

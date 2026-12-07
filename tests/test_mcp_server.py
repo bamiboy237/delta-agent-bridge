@@ -13,7 +13,7 @@ from unittest.mock import patch
 from delta_bridge.cli import DeltaCliError
 from delta_bridge.mcp_server import TOOLS, handle_rpc_request
 from delta_bridge.outbox import enqueue_update, list_pending_files
-from delta_bridge.state import append_inbox_entry, get_or_create_session, load_cursor, load_session
+from delta_bridge.state import append_inbox_entry, get_or_create_session, load_cursor, load_session, update_session
 from tests.fakes import install_fake_delta
 
 
@@ -291,6 +291,59 @@ class TestMcpServer(unittest.TestCase):
         comments_res = self._call("get_thread_prose", {"thread": "thread_doorbell", "format": "comments"})
         self.assertEqual(comments_res["format"], "comments")
         self.assertEqual(comments_res["returned_count"], 1)
+
+    def test_join_thread_reads_nested_producer_next_sequence_and_clears_fencing(self) -> None:
+        state_path = Path(os.environ["FAKE_DELTA_STATE"])
+        fake_st = (
+            json.loads(state_path.read_text(encoding="utf-8"))
+            if state_path.is_file()
+            else {
+                "contract": {"operation": "contract", "min": 8, "max": 13},
+                "orgs": [{"id": "org_1", "name": "Test Org", "current": True}],
+                "threads": {},
+                "worktrees": [],
+                "append_mode": "ok",
+                "watch_frames": [],
+                "calls": [],
+            }
+        )
+        fake_st["threads"]["antigravity:join-seq-1"] = {
+            "thread_id": "thread_nested",
+            "reference": "thread_nested",
+            "records": [],
+            "next_sequence": 939,
+            "visibility": "private",
+        }
+        state_path.write_text(json.dumps(fake_st), encoding="utf-8")
+
+        sess = get_or_create_session(
+            source="antigravity",
+            producer_name="Antigravity",
+            external_id="join-seq-1",
+            cwd=str(self.tmp_path),
+        )
+        update_session(
+            sess.session_key,
+            lambda s: (
+                s.fenced_turns.append(37),
+                s.superseded_turns.append(31),
+            ),
+        )
+
+        with patch("delta_bridge.mcp_server.stop_bridge", return_value=None), patch(
+            "delta_bridge.mcp_server.ensure_bridge_running",
+            return_value=os.getpid(),
+        ), patch("delta_bridge.mcp_server.time.sleep", return_value=None):
+            joined = self._call(
+                "join_thread",
+                {"thread": "thread_nested", "session_id": "join-seq-1"},
+            )
+        self.assertEqual(joined["next_sequence"], 939)
+        reloaded = load_session(sess.session_key)
+        assert reloaded is not None
+        self.assertEqual(reloaded.next_sequence, 939)
+        self.assertEqual(reloaded.fenced_turns, [])
+        self.assertEqual(reloaded.superseded_turns, [])
 
 
 if __name__ == "__main__":
