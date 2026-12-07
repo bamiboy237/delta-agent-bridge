@@ -6,6 +6,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
+from adapters.base import make_user_message
 from delta_bridge.bridge import ensure_bridge_running, stop_bridge
 from delta_bridge.cli import DeltaError, check_contract, resolve_git_root
 from delta_bridge.config import load_global_config, resolve_organization, resolve_sync_mode
@@ -23,7 +24,7 @@ from delta_bridge.state import (
     wake_bridge,
 )
 
-from .translator import translate_codex_delta
+from .translator import normalize_codex_user_message, translate_codex_delta
 
 SOURCE = "codex"
 PRODUCER_NAME = "Codex CLI"
@@ -219,22 +220,25 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
                 notes.append(f"{_REMOTE_MARKER}\n{txt}")
 
         prompt_text = payload.get("prompt")
-        if event == "UserPromptSubmit" and isinstance(prompt_text, str) and prompt_text.strip() and _REMOTE_MARKER not in prompt_text:
+        if (
+            event == "UserPromptSubmit"
+            and not state.transcript_path
+            and isinstance(prompt_text, str)
+            and prompt_text.strip()
+            and _REMOTE_MARKER not in prompt_text
+        ):
+            prompt_text = normalize_codex_user_message(prompt_text.strip())
             if not state.title_sent:
                 enqueue_update(
                     key,
-                    {"sessionUpdate": "session_info_update", "title": " ".join(prompt_text.strip().splitlines()[:1])[:80]},
+                    {"sessionUpdate": "session_info_update", "title": " ".join(prompt_text.splitlines()[:1])[:80]},
                     turn_sequence=None,
                 )
                 update_session(key, lambda s: setattr(s, "title_sent", True))
             if state.active_turn_seq is None:
                 enqueue_update(
                     key,
-                    {
-                        "sessionUpdate": "user_message",
-                        "messageId": f"codex:prompt:{int(time.time() * 1000)}",
-                        "content": [{"type": "text", "text": prompt_text.strip()}],
-                    },
+                    make_user_message(f"codex:prompt:{int(time.time() * 1000)}", prompt_text),
                     turn_sequence=None,
                 )
                 enqueue_turn_start(key)

@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from delta_bridge.cli import DeltaCliError
 from delta_bridge.mcp_server import TOOLS, handle_rpc_request
 from delta_bridge.outbox import enqueue_update, list_pending_files
 from delta_bridge.state import append_inbox_entry, get_or_create_session, load_cursor, load_session
@@ -192,6 +193,36 @@ class TestMcpServer(unittest.TestCase):
             {"thread": "thread_99", "message": "Finished tests from ChatGPT Dot", "source": "chatgpt-dots"},
         )
         self.assertEqual(posted["thread_id"], "thread_99")
+
+    def test_search_threads_preserves_quoted_query(self) -> None:
+        query = 'body:"lock order" -title:"draft notes"'
+        result = self._call("search_threads", {"query": query})
+        self.assertEqual(result["query"], query)
+        self.assertTrue(result["auto_local"])
+
+    def test_search_threads_prefers_delta_message_numbers(self) -> None:
+        search = {"hits": [{"id": "thread_doorbell", "matches": [
+            {"field": "assistant", "text": "**doorbell**", "message_number": 10},
+        ]}]}
+        prose = [{"id": "thread_doorbell", "prose": [
+            {"number": 4, "role": "assistant", "text": "The doorbell rang."},
+            {"number": 10, "role": "assistant", "text": "Test the doorbell again."},
+        ]}]
+        with patch("delta_bridge.mcp_server.run_delta", side_effect=[search, prose]) as run:
+            hit = self._call("search_threads", {"query": "body:doorbell"})["hits"][0]
+        self.assertEqual(hit["matches"][0]["message_number"], 10)
+        self.assertEqual(hit["matched_messages"][0]["number"], 10)
+        run.assert_called_once()
+
+    def test_search_timeout_suggests_narrower_mcp_query(self) -> None:
+        with patch("delta_bridge.mcp_server.run_delta", side_effect=DeltaCliError("Timed out", code="timeout")):
+            response = handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "search_threads", "arguments": {"query": "body:doorbell"},
+            }})
+        result = response["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("search_threads", result["content"][0]["text"])
+        self.assertIn("repo:", result["content"][0]["text"])
 
     def test_search_threads_enriches_message_numbers_and_auto_local_and_prose(self) -> None:
         state_path = Path(os.environ["FAKE_DELTA_STATE"])

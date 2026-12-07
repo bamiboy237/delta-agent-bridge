@@ -19,6 +19,7 @@ from adapters.base import (
     make_tool_call_result,
     make_tool_call_start,
     make_user_message,
+    normalize_user_message,
     relative_path,
 )
 
@@ -181,7 +182,7 @@ def translate_zed_messages(
 
         if "User" in msg and isinstance(msg["User"], dict):
             user_obj = msg["User"]
-            text = _extract_zed_text(user_obj.get("content"))
+            text = normalize_user_message(_extract_zed_text(user_obj.get("content")))
             if text:
                 if not title_already_sent and discovered_title is None:
                     discovered_title = text

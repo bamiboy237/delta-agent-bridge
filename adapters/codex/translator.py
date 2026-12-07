@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,10 +14,24 @@ from adapters.base import (
     make_tool_call_result,
     make_tool_call_start,
     make_user_message,
+    normalize_user_message,
     relative_path,
 )
 
 _DELTA_ECHO_MARKER = "<!-- delta-remote-item -->"
+_IMAGE_WRAPPER = re.compile(
+    r'^<image name=(\[Image #\d+\])\s+path="[^"\r\n]*"\s*>\s*</image>\s*',
+    re.MULTILINE,
+)
+
+
+def normalize_codex_user_message(text: str) -> str:
+    labels = _IMAGE_WRAPPER.findall(text)
+    if labels:
+        text = _IMAGE_WRAPPER.sub("", text).strip()
+        missing_labels = [label for label in dict.fromkeys(labels) if label not in text]
+        text = "\n".join([*missing_labels, text]).strip()
+    return normalize_user_message(text)
 
 
 def _is_codex_framing_message(text: str) -> bool:
@@ -88,7 +103,7 @@ def translate_codex_delta(
         return [], cursor, None
 
     byte_offset = int(cursor.get("byte_offset") or 0)
-    last_idx = int(cursor.get("last_step_index") or -1)
+    last_idx = int(cursor.get("last_step_index", -1))
     emitted_ids: List[str] = list(cursor.get("emitted_ids") or [])
     emitted_set = set(emitted_ids)
     call_meta: Dict[str, Dict[str, Any]] = dict(cursor.get("call_meta") or {})
@@ -146,6 +161,7 @@ def translate_codex_delta(
             text = _extract_content_text(payload.get("content") or payload.get("message"))
             if not text or _DELTA_ECHO_MARKER in text or _is_codex_framing_message(text):
                 continue
+            text = normalize_codex_user_message(text)
             mid = f"codex:{last_idx}:user"
             if mid not in emitted_set:
                 if not title_already_sent and discovered_title is None:

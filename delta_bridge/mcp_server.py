@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import HARD_MAX_CHARS, MAX_MESSAGES_PER_CALL, __version__
 from .bridge import ensure_bridge_running, stop_bridge
 from .cli import (
+    DeltaCliError,
     DeltaError,
     org_list,
     org_switch,
@@ -353,6 +354,11 @@ def _normalize_match_text(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip().lower()
 
 
+def _match_message_number(match: Any) -> Optional[int]:
+    number = match.get("message_number") if isinstance(match, dict) else None
+    return number if type(number) is int and number > 0 else None
+
+
 def _bounded_match_snippet(text: str, terms: List[str], max_len: int = 240) -> str:
     collapsed = re.sub(r"\s+", " ", text).strip()
     if len(collapsed) <= max_len:
@@ -406,37 +412,38 @@ def _match_prose_entries(
         field = str(copy_m.get("field") or "")
         raw_snippet = str(copy_m.get("text") or "")
         bold_terms = [b.strip().lower() for b in re.findall(r"\*\*(.+?)\*\*", raw_snippet) if b.strip()]
-        norm_snippet = _normalize_match_text(raw_snippet)
+        entry_num = _match_message_number(copy_m)
+        role = copy_m.get("message_role") or (field if field in ("user", "assistant") else "unknown")
 
-        best_entry: Optional[Tuple[int, str, str, str]] = None
-        if len(norm_snippet) >= 6:
-            for item in normalized_entries:
-                if norm_snippet in item[3]:
-                    best_entry = item
-                    break
+        if entry_num is None:
+            norm_snippet = _normalize_match_text(raw_snippet)
+            best_entry = None
+            if len(norm_snippet) >= 6:
+                best_entry = next((item for item in normalized_entries if norm_snippet in item[3]), None)
 
-        if best_entry is None and field in ("body", "user", "assistant", "comment"):
-            probe_terms = bold_terms or terms
-            best_score = 0
-            for item in normalized_entries:
-                score = sum(1 for t in probe_terms if t in item[3])
-                if score > best_score:
-                    best_score = score
-                    best_entry = item
+            if best_entry is None and field in ("body", "user", "assistant", "comment"):
+                probe_terms = bold_terms or terms
+                best_score = 0
+                for item in normalized_entries:
+                    score = sum(1 for term in probe_terms if term in item[3])
+                    if score > best_score:
+                        best_score = score
+                        best_entry = item
 
-        if best_entry is not None:
-            entry_num, role, raw_text, _ = best_entry
-            copy_m["message_number"] = entry_num
-            copy_m["message_role"] = role
-            if entry_num not in seen_nums and len(matched_messages) < 5:
-                seen_nums.add(entry_num)
-                matched_messages.append(
-                    {
-                        "number": entry_num,
-                        "role": role,
-                        "snippet": _bounded_match_snippet(raw_text, bold_terms or terms),
-                    }
-                )
+            if best_entry is not None:
+                entry_num, role, raw_snippet, _ = best_entry
+                copy_m["message_number"] = entry_num
+                copy_m["message_role"] = role
+
+        if entry_num is not None and entry_num not in seen_nums and len(matched_messages) < 5:
+            seen_nums.add(entry_num)
+            matched_messages.append(
+                {
+                    "number": entry_num,
+                    "role": role,
+                    "snippet": _bounded_match_snippet(raw_snippet, bold_terms or terms),
+                }
+            )
         enriched_matches.append(copy_m)
 
     if not matched_messages and terms:
@@ -490,31 +497,37 @@ def handle_search_threads(args: Dict[str, Any]) -> Any:
         cmd.extend(["--similar-to", similar_to])
 
     if query and query.strip():
-        try:
-            tokens = shlex.split(query)
-        except ValueError:
-            tokens = query.split()
-        if tokens:
-            cmd.append("--")
-            cmd.extend(tokens)
+        cmd.extend(["--", query])
 
-    data = run_delta(cmd, cwd=cwd, timeout=120 if local else 30)
+    try:
+        data = run_delta(cmd, cwd=cwd, timeout=45 if local else 20, retry_ipc=False)
+    except DeltaCliError as exc:
+        if exc.code != "timeout":
+            raise
+        raise DeltaError(
+            "search_threads timed out. Retry with a narrower query using repo: or after:, "
+            "or set a smaller limit."
+        ) from exc
     if isinstance(data, dict):
         result = dict(data)
         hits = result.get("hits")
         if locate_messages and isinstance(hits, list) and hits:
-            hit_ids = [
-                str(h["id"])
-                for h in hits[:5]
-                if isinstance(h, dict) and isinstance(h.get("id"), str) and h.get("id")
-            ]
+            hit_ids = []
+            for hit in hits[:5]:
+                if not isinstance(hit, dict) or not isinstance(hit.get("id"), str) or not hit["id"]:
+                    continue
+                matches = hit.get("matches")
+                if isinstance(matches, list) and matches and all(_match_message_number(match) for match in matches):
+                    continue
+                hit_ids.append(hit["id"])
             prose_by_id: Dict[str, List[Dict[str, Any]]] = {}
             if hit_ids:
                 try:
                     prose_raw = run_delta(
                         ["thread", "show", "--format", "prose", *hit_ids],
                         cwd=cwd,
-                        timeout=30,
+                        timeout=10,
+                        retry_ipc=False,
                     )
                     items = (
                         prose_raw
@@ -531,18 +544,19 @@ def handle_search_threads(args: Dict[str, Any]) -> Any:
 
             new_hits: List[Any] = []
             for idx, hit in enumerate(hits):
-                if idx < 5 and isinstance(hit, dict) and str(hit.get("id") or "") in prose_by_id:
+                if idx < 5 and isinstance(hit, dict):
                     hit_copy = dict(hit)
                     raw_matches = hit_copy.get("matches")
                     match_list = raw_matches if isinstance(raw_matches, list) else []
                     enriched_matches, matched_messages = _match_prose_entries(
-                        prose_by_id[str(hit_copy["id"])],
+                        prose_by_id.get(str(hit_copy.get("id") or ""), []),
                         match_list,
                         query or "",
                     )
                     if isinstance(raw_matches, list):
                         hit_copy["matches"] = enriched_matches
-                    hit_copy["matched_messages"] = matched_messages
+                    if matched_messages and not hit_copy.get("matched_messages"):
+                        hit_copy["matched_messages"] = matched_messages
                     new_hits.append(hit_copy)
                 else:
                     new_hits.append(hit)
@@ -550,7 +564,7 @@ def handle_search_threads(args: Dict[str, Any]) -> Any:
         if auto_local:
             result["auto_local"] = True
             notes = result.get("notes")
-            note_msg = "Auto-enabled --local (timeout 120s) for body:/wrote: search."
+            note_msg = "Enabled local search for body: or wrote:."
             if isinstance(notes, list):
                 result["notes"] = [*notes, note_msg]
             else:

@@ -14,6 +14,7 @@ from adapters.base import (
     make_tool_call_result,
     make_tool_call_start,
     make_user_message,
+    normalize_user_message,
     relative_path,
 )
 
@@ -153,7 +154,7 @@ def translate_transcript_delta(
             raw_content = str(step.get("content") or "")
             if _DELTA_ECHO_MARKER in raw_content:
                 continue
-            text = extract_user_prompt(raw_content)
+            text = normalize_user_message(extract_user_prompt(raw_content))
             msg_id = f"ag:step-{step_idx}:user"
             if text and msg_id not in emitted_set:
                 if not title_already_sent and discovered_title is None:

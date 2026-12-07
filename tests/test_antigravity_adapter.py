@@ -69,6 +69,20 @@ class TestAntigravityAdapter(unittest.TestCase):
         self.assertIn("synced via Git worktree", updates[-1]["content"][0]["content"]["text"])
         self.assertEqual(cursor["last_step_index"], 3)
 
+    def test_question_reply_inside_user_request_keeps_only_question_and_answer(self) -> None:
+        transcript = self.tmp_path / "question.jsonl"
+        answer = json.dumps([{"question": "Which editor?", "answer": "Zed", "questionItemId": "internal"}])
+        reply = f"<send_user_message_question_reply>{answer}</send_user_message_question_reply>"
+        row = {
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": f"<USER_REQUEST>{reply}</USER_REQUEST><ADDITIONAL_METADATA>internal</ADDITIONAL_METADATA>",
+        }
+        transcript.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        updates, _, _ = translate_transcript_delta(str(transcript), {}, global_cfg={})
+        self.assertEqual(updates[-1]["content"][0]["text"], "**Which editor?**\n\nZed")
+        self.assertNotIn("internal", json.dumps(updates))
+
     def test_hooks_cache_safe_and_supersession_and_subagent(self) -> None:
         repo = self.tmp_path / "repo"
         repo.mkdir()

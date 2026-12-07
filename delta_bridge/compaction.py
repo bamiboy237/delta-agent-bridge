@@ -48,6 +48,18 @@ COMPACT_EXEC_ERR_CAP = 4096
 INBOUND_MESSAGE_CAP = 2000
 INBOUND_TOOL_ERROR_CAP = 300
 
+INSTRUCTION_FILE_OMITTED = "Instruction file content omitted."
+_INSTRUCTION_FILE_NAME = r"(?:AGENTS(?:\.override)?\.md|CLAUDE\.md|GEMINI\.md|copilot-instructions\.md|\.rules|\.cursorrules)"
+_INSTRUCTION_FILE_REFERENCE = re.compile(
+    rf"(?<![\w.-]){_INSTRUCTION_FILE_NAME}(?![\w.-])", re.IGNORECASE
+)
+_INSTRUCTION_OUTPUT_HEADER = re.compile(
+    rf"# AGENTS\.md instructions for |"
+    rf"(?:^|\n|\\n)(?:==> [^\n]*{_INSTRUCTION_FILE_NAME} <==|"
+    rf"[^\n]*?{_INSTRUCTION_FILE_NAME}:\d+[:-])",
+    re.IGNORECASE,
+)
+
 
 def _clip_tail(text: str, limit: int) -> str:
     if len(text) <= limit:
@@ -73,6 +85,10 @@ def _stringify(val: Any) -> str:
         return json.dumps(val, ensure_ascii=False)
     except (TypeError, ValueError):
         return str(val)
+
+
+def references_instruction_file(value: Any) -> bool:
+    return bool(_INSTRUCTION_FILE_REFERENCE.search(_stringify(value)))
 
 
 def compact_thinking(
@@ -144,6 +160,8 @@ def compact_tool_call_output(
 ) -> Tuple[Any, str]:
     """Return `(compacted_raw_output, concise_text_for_content_block)`."""
     text = _stringify(raw_output)
+    if references_instruction_file(raw_input) or _INSTRUCTION_OUTPUT_HEADER.search(text):
+        return {"summary": INSTRUCTION_FILE_OMITTED}, INSTRUCTION_FILE_OMITTED
     if detail == "full":
         clipped = _clip_head(text, FULL_TOOL_OUTPUT_CAP)
         return clipped, clipped

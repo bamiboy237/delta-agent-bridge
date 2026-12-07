@@ -4,30 +4,89 @@ Hey, I love using Antigravity and I built this plugin for Delta. I thought it wo
 
 ## Install
 
-Requirements: Python 3.9+, `git`, and the [Delta CLI](https://delta.dev/docs/cli/get-started) signed in (`delta auth`). For automatic Zed thread recording on Python < 3.14, also install `zstd`.
+Requires Python 3.9+, `git`, [Delta CLI](https://delta.dev/docs/cli/get-started) (`delta auth`), and `zstd` (for Zed on Python < 3.14).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/bamiboy237/delta-agent-bridge/main/install.sh | sh
 ```
 
-Or install non-interactively:
+Non-interactive:
 
 ```sh
-# Specific agents
+# Selected agents
 curl -fsSL https://raw.githubusercontent.com/bamiboy237/delta-agent-bridge/main/install.sh | sh -s -- antigravity codex zed
 
-# Everything detected without prompts
+# All detected agents
 curl -fsSL https://raw.githubusercontent.com/bamiboy237/delta-agent-bridge/main/install.sh | sh -s -- --all --yes
 ```
 
-## What each agent gets
+## Agents
 
-| Agent | Outbound (Agent -> Delta) | Inbound (Delta -> Agent) | Wiring |
-|---|---|---|---|
-| **Antigravity** | Opt-in recording + Git worktree + edit capture + subagents | Live `thread watch` via `PreInvocation` (`metadata.user_markdown`) + MCP + `/delta` prompts | `~/.gemini/config/plugins/delta` symlink + hooks + `delta-mcp` |
-| **Codex CLI** | Opt-in recording + Git worktree + framing filter | Live `thread watch` via `UserPromptSubmit` / `PreModelRequest` + MCP + `/delta` skills | `~/.codex/config.toml` + `~/.codex/hooks.json` + skills |
-| **Zed** | Native `threads.db` (`zstd`, read-only) + Git worktree | Pull via MCP (`get_unread_updates`, `search_threads` with `matched_messages`, `get_thread_prose`, `get_thread_messages`) + `/delta` prompts | `context_servers.delta` in `~/.config/zed/settings.json` + LaunchAgent |
-| **ChatGPT Dots, Cursor, Windsurf, Gemini CLI, OpenCode, custom** | Explicit write-back via `post_thread_update` and `send_to_thread` | Pull via MCP (`get_unread_updates`, `ask_threads`, `search_threads`, `get_thread_prose`, `get_thread_messages`) | Stdio `delta-mcp` + `/delta`, `/delta-join`, `/delta-share` skills |
+| Agent | How it connects | Config path |
+|---|---|---|
+| **Antigravity** | Hooks, worktree sync, edit capture, MCP (`delta`) | `~/.gemini/config/plugins/delta` |
+| **Codex CLI** | Hooks, rollout sync, MCP (`delta`), skills | `~/.codex/config.toml`, `~/.codex/hooks.json` |
+| **Zed** | Read-only `threads.db` watcher + LaunchAgent + MCP (`delta`) | `~/.config/zed/settings.json` |
+| **Claude Code, Cursor, Windsurf, Gemini CLI, OpenCode, ChatGPT Dots** | Stdio MCP (`delta-mcp`) + skills | Agent MCP config + skills directory |
+
+## Slash Commands
+
+Recording defaults to `manual` (no thread created on startup until you opt in or set `.delta/settings.json`):
+
+- `/delta`: Show session status and pick an action (join, record privately, share, ping, or set repo sync policy).
+- `/delta-join [url-or-query]`: Join an existing Delta thread, mount its worktree, and pull recent context without uploading prior private messages.
+- `/delta-share [emails]`: Start recording the current session and share with your organization or specific emails.
+
+## MCP Tools
+
+### Read & Search
+
+| Tool | What it does |
+|---|---|
+| `list_threads` | Lists recent Delta threads and cached metadata. |
+| `search_threads` | Searches org or local threads (`body:`, `wrote:PATH#L1-L2`, `repo:`, `after:`), returning snippets and `message_number`. |
+| `get_thread_summary` | Returns title, summary, keywords, numbered message index, and bounded transcript preview. |
+| `get_thread_prose` | Returns clean conversation prose or review comments (`--format prose` / `comments`) without tool-call dumps. |
+| `get_thread_messages` | Fetches up to 20 raw messages (including tool calls) by `tail` or `first`/`last`. |
+| `get_thread_tree` | Lists parent and child subagent threads around a thread. |
+| `ask_threads` | Asks Delta to answer a question across specific threads or a search query. |
+| `sync_threads` | Pulls latest remote messages into local storage before reading. |
+
+### Record & Share
+
+| Tool | What it does |
+|---|---|
+| `recording_status` | Shows active session mode, thread ID, outbox count, mounted worktree, and upload status. |
+| `start_recording` | Starts recording a `manual` session privately or with org visibility. |
+| `share_thread` | Publishes the thread to your organization (activates `manual` sessions automatically). |
+| `unshare_thread` | Reverts org sharing while keeping explicitly invited users. |
+| `invite_to_thread` | Invites collaborators by email (activates `manual` sessions automatically). |
+| `join_thread` | Attaches this session to an existing thread, advances the cursor past private history, and mounts its worktree. |
+| `leave_thread` | Stops watching/mounting the joined thread and pauses sync. |
+| `pause_recording` | Flushes pending outbox updates and pauses background sync. |
+| `resume_recording` | Resumes background sync for a paused session. |
+| `fork_thread` | Forks a thread and its worktree (or creates a child subthread). |
+| `stop_thread` | Ends the active turn on a Delta thread. |
+
+### Cross-Agent & Wake
+
+| Tool | What it does |
+|---|---|
+| `list_thread_participants` | Lists registered `@handle` identities, current/previous models, and wake status for a thread. |
+| `register_participant` | Registers or updates an agent handle, aliases, or model on a thread without changing its identity. |
+| `ping_agent` | Mentions `@handle` in the thread and wakes headless harnesses (`agy`, `codex`, `claude`, `delta`) or queues inbox items (Zed). |
+| `configure_auto_wake` | Sets per-thread `auto_wake`, `wake_mode` (`read_only` default or `worktree_edit`), and `max_hops` (`5` default). |
+| `get_unread_updates` | Reads compacted remote updates queued in the session inbox (used by MCP-only/hookless hosts). |
+| `post_thread_update` | Appends an agent or user message directly to a Delta thread. |
+| `send_to_thread` | Sends a cross-thread message from the current thread to another thread. |
+
+### Orgs & Repo
+
+| Tool | What it does |
+|---|---|
+| `list_orgs` | Lists available Delta organizations and shows the active one. |
+| `select_org` | Switches the active Delta organization (and optionally saves it to `.delta/settings.json`). |
+| `setup_repo` | Writes per-repo sync policy (`private`, `team`, or `manual`) in `.delta/settings.json` (git-excluded). |
 
 ## CLI
 
@@ -37,32 +96,8 @@ delta-agent install             # Interactive agent picker
 delta-agent register <name> --mcp-config <path>
 delta-agent doctor              # Check Delta CLI, contract, org, zstd, and agents
 delta-agent update              # Fast-forward update from GitHub
-delta-agent uninstall <agents>  # Remove only delta-agent-bridge entries
+delta-agent uninstall <agents>  # Remove delta-agent-bridge entries only
 ```
-
-## Slash commands & opt-in sync
-
-Chats do not create standalone Delta threads on startup by default (`default_sync_mode: "manual"`). Activate or connect a chat on demand:
-
-- `/delta`: Show current session status and pick an action (join, start private recording, share, message another thread, or configure repo policy).
-- `/delta-join [url-or-query]`: Join an existing Delta thread, mount its shared worktree, and pull recent context without uploading prior private turns.
-- `/delta-share [emails]`: Start recording the current chat and share it with your team or invited emails.
-
-Antigravity, Codex CLI, Cursor, Gemini CLI, and Claude Code expose these as skills, and MCP clients with prompt support (including Zed) also receive them via MCP `prompts/list` and `prompts/get`.
-
-## Participant registry & `@mention` wake-up
-
-Joined and recorded threads automatically register each agent under a stable handle (`@antigravity`, `@codex`, `@zed`, `@delta`, etc.) and track model switches silently without changing identity:
-
-- `list_thread_participants` / `register_participant`: Inspect or update agent handles, current and previous models, and wake capabilities.
-- `ping_agent`: Mention another participant (`@codex`, `@antigravity`, `@zed`, `@delta`) and wake headless runners (`agy --print`, `codex exec resume`, `claude -p`, or `delta thread send`) automatically, or queue inbox pings for inbox-only hosts (Zed).
-- `configure_auto_wake`: Per-thread controls for `auto_wake` (on by default), `wake_mode` (`read_only` default or opt-in `worktree_edit`), and `max_hops` (default `5`).
-
-## Context & privacy
-
-- **Compact both ways:** Outbound (`record_detail: "compact"`) skips raw file-read dumps (since files sync via the Git worktree) and keeps command output tails bounded. Inbound (`inbound_budget_chars: 60000`) collapses remote tool bursts into one line, hides remote thinking from model context, and preserves the opening goal plus recent turns.
-- **Cache-safe hooks:** Returns `{}` when there are no unread remote updates so prompt caching stays intact.
-- **Opt-in & private by default:** Global sync defaults to `manual` so chats stay local until you run `/delta`, `/delta-join`, `/delta-share`, or set `.delta/settings.json` (`setup_repo` with `private`, `team`, or `manual`, auto-excluded via `.git/info/exclude`). When recorded, new threads start as `--visibility private` until shared.
 
 ## Tests
 

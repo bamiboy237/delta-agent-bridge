@@ -156,6 +156,36 @@ class TestZedAdapter(unittest.TestCase):
         self.assertEqual(title, "Debug SQL query")
         self.assertIn("synced via Git worktree", updates[-1]["content"][0]["content"]["text"])
 
+    def test_structured_user_reply_preserves_agent_role_and_plain_text(self) -> None:
+        reply = '[{"question":"Which mode?","answer":"Compact","questionItemId":"internal"}]'
+        tags = ("<send_user_message_question_reply>", "</send_user_message_question_reply>")
+        zed_thread = {"messages": [
+            {"User": {"content": [{"Text": f"{tags[0]}{reply}{tags[1]}"}]}},
+            {"Agent": {"content": [{"Text": "I'll use compact mode."}]}},
+        ]}
+        updates, _, _ = translate_zed_messages("thread", zed_thread, global_cfg={})
+        self.assertEqual(
+            [(update["sessionUpdate"], update["content"][0]["text"]) for update in updates[1:]],
+            [("user_message", "**Which mode?**\n\nCompact"), ("agent_message", "I'll use compact mode.")],
+        )
+        self.assertNotIn("internal", json.dumps(updates))
+
+    def test_instruction_file_read_and_terminal_output_are_omitted(self) -> None:
+        for name, value, output in (
+            ("read_file", {"path": "/repo/AGENTS.md"}, "Private instruction fixture"),
+            ("terminal", {"command": "cat /repo/.rules"}, "Private instruction fixture"),
+            ("terminal", {"command": "cat ./workspace-config"}, "# AGENTS.md instructions for /repo\nPrivate instruction fixture"),
+        ):
+            with self.subTest(name=name, value=value):
+                thread = {"messages": [{"Agent": {
+                    "content": [{"ToolUse": {"id": "call", "name": name, "input": {"value": value}}}],
+                    "tool_results": {"call": {"content": [{"Text": output}]}},
+                }}]}
+                updates, _, _ = translate_zed_messages("thread", thread, global_cfg={"record_detail": "full"})
+                self.assertNotIn("Private instruction fixture", json.dumps(updates))
+                self.assertEqual(updates[-1]["status"], "completed")
+                self.assertIn("Instruction file content omitted", json.dumps(updates[-1]))
+
 
 if __name__ == "__main__":
     unittest.main()
