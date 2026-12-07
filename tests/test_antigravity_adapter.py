@@ -178,6 +178,16 @@ class TestAntigravityAdapter(unittest.TestCase):
             assert resumed is not None and resumed.active_turn_seq is not None
             self.assertGreater(resumed.active_turn_seq, stale_seq)
 
+            # Fenced turn on PostInvocation also uses soft handoff (never terminates)
+            fenced_seq = resumed.active_turn_seq
+            update_session(key, lambda s: s.fenced_turns.append(fenced_seq))
+            post_inv = handle_hook({**common, "hookEventName": "PostInvocation"})
+            self.assertEqual(post_inv, {})
+            after_fence = load_session(key)
+            assert after_fence is not None
+            self.assertIsNone(after_fence.active_turn_seq)
+            self.assertNotIn(fenced_seq, after_fence.fenced_turns)
+
             # Stop on clean session
             self.assertGreater(len(list_pending_files(key)), 0)
 

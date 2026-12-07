@@ -316,19 +316,6 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {}
 
     if event == "PostInvocation":
-        if is_turn_taken_over:
-            _emit_idempotent_idle(state)
-            wake_bridge(key)
-            return {
-                "injectSteps": [
-                    {
-                        "errorMessage": {
-                            "userMessage": "Delta turn stopped: another collaborator took over this thread."
-                        }
-                    }
-                ],
-                "terminationBehavior": "terminate",
-            }
         _flush_transcript(state, global_cfg)
         wake_bridge(key)
         return {}
