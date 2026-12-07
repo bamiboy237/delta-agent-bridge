@@ -137,7 +137,11 @@ def build_headless_command(
     raise DeltaError(f"Source {source!r} has no headless CLI wake runner.")
 
 
-def run_headless_wake(
+class _HeadlessCommandFailed(DeltaError):
+    """Raised when headless CLI returns non-zero or empty output."""
+
+
+def _run_headless_once(
     participant: Dict[str, Any],
     prompt: str,
     *,
@@ -170,7 +174,7 @@ def run_headless_wake(
         )
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-            raise DeltaError(f"Headless wake for {source} failed: {err_msg[:400]}")
+            raise _HeadlessCommandFailed(f"Headless wake for {source} failed: {err_msg[:400]}")
 
         reply = ""
         if codex_out_path and os.path.isfile(codex_out_path):
@@ -178,7 +182,7 @@ def run_headless_wake(
         if not reply:
             reply = proc.stdout.strip()
         if not reply:
-            raise DeltaError(f"Headless wake for {source} produced an empty reply.")
+            raise _HeadlessCommandFailed(f"Headless wake for {source} produced an empty reply.")
         return reply
     except subprocess.TimeoutExpired as exc:
         raise DeltaError(f"Headless wake for {source} timed out after {timeout}s.") from exc
@@ -190,6 +194,24 @@ def run_headless_wake(
                 os.unlink(codex_out_path)
             except OSError:
                 pass
+
+
+def run_headless_wake(
+    participant: Dict[str, Any],
+    prompt: str,
+    *,
+    wake_mode: str = "read_only",
+    timeout: int = 180,
+) -> str:
+    ext_id = str(participant.get("external_id") or "")
+    has_real_id = bool(ext_id and not ext_id.startswith("mcp-"))
+    try:
+        return _run_headless_once(participant, prompt, wake_mode=wake_mode, timeout=timeout)
+    except _HeadlessCommandFailed:
+        if not has_real_id:
+            raise
+        stateless_participant = {**participant, "external_id": ""}
+        return _run_headless_once(stateless_participant, prompt, wake_mode=wake_mode, timeout=timeout)
 
 
 def wake_participant(

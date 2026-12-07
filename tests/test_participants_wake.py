@@ -22,7 +22,7 @@ from delta_bridge.participants import (
 )
 from delta_bridge.remote_view import RemoteView
 from delta_bridge.state import drain_inbox, get_or_create_session
-from delta_bridge.wake import build_headless_command, wake_participant
+from delta_bridge.wake import build_headless_command, run_headless_wake, wake_participant
 from tests.fakes import install_fake_delta
 
 
@@ -306,6 +306,30 @@ class TestParticipantsWake(unittest.TestCase):
         self.assertEqual(ping_res["target"], "codex")
         self.assertEqual(ping_res["wake"]["status"], "replied")
         self.assertEqual(ping_res["wake"]["wake_mode"], "worktree_edit")
+
+    def test_run_headless_wake_falls_back_to_stateless_when_resume_fails(self) -> None:
+        from unittest.mock import MagicMock
+
+        calls = []
+
+        def _fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if "--conversation" in cmd:
+                return MagicMock(returncode=1, stderr="conversation locked", stdout="")
+            return MagicMock(returncode=0, stdout="Stateless reply ok", stderr="")
+
+        with patch("delta_bridge.wake.find_harness_bin", return_value="/usr/local/bin/agy"), patch(
+            "delta_bridge.wake.subprocess.run", side_effect=_fake_run
+        ):
+            reply = run_headless_wake(
+                {"source": "antigravity", "external_id": "conv-locked", "cwd": str(self.tmp_path)},
+                "Ping prompt",
+                wake_mode="read_only",
+            )
+        self.assertEqual(reply, "Stateless reply ok")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--conversation", calls[0])
+        self.assertNotIn("--conversation", calls[1])
 
 
 if __name__ == "__main__":

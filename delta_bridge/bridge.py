@@ -605,58 +605,64 @@ class BridgeCoordinator:
             release_shared_mount(self._mounted_repo_root, self.session_key)
             self._mounted_repo_root = None
 
+    def _run_locked(self) -> int:
+        signal.signal(signal.SIGUSR1, self._handle_sigusr1)
+        signal.signal(signal.SIGTERM, self._handle_stop)
+        signal.signal(signal.SIGINT, self._handle_stop)
+
+        update_session(self.session_key, lambda s: setattr(s, "bridge_pid", os.getpid()))
+        self.log(f"bridge started pid={os.getpid()}")
+
+        wake_file = self.sdir / "wake"
+        last_wake_mtime = 0.0
+
+        try:
+            while not self.stop_event.is_set():
+                state = load_session(self.session_key)
+                if state is None:
+                    break
+                global_cfg = load_global_config()
+                idle_limit = int(global_cfg.get("idle_timeout_seconds") or 1800)
+
+                state = self._bootstrap_session(state, global_cfg) or state
+                if state.thread_id and state.mode not in ("paused", "disabled"):
+                    self._ensure_watch_running(state, global_cfg)
+                    self._flush_outbox(state)
+                    process_pending_children(state)
+
+                pending = list_pending_files(self.session_key)
+                if not pending and (time.time() - state.last_activity_ts) > idle_limit:
+                    self.log("idle timeout reached with empty outbox; exiting cleanly")
+                    break
+
+                # Poll wake file + sleep briefly.
+                self.wake_event.wait(timeout=0.5)
+                self.wake_event.clear()
+                try:
+                    if wake_file.is_file():
+                        mtime = wake_file.stat().st_mtime
+                        if mtime != last_wake_mtime:
+                            last_wake_mtime = mtime
+                except OSError:
+                    pass
+        finally:
+            self._shutdown_children()
+            update_session(
+                self.session_key,
+                lambda s: setattr(s, "bridge_pid", None) if s.bridge_pid == os.getpid() else None,
+            )
+            self.log("bridge stopped")
+        return 0
+
     def run(self) -> int:
-        with locked_file(self.sdir / "bridge.lock", blocking=False) as acquired:
-            if not acquired:
+        deadline = time.time() + 2.0
+        while True:
+            with locked_file(self.sdir / "bridge.lock", blocking=False) as acquired:
+                if acquired:
+                    return self._run_locked()
+            if time.time() >= deadline:
                 return 0
-
-            signal.signal(signal.SIGUSR1, self._handle_sigusr1)
-            signal.signal(signal.SIGTERM, self._handle_stop)
-            signal.signal(signal.SIGINT, self._handle_stop)
-
-            update_session(self.session_key, lambda s: setattr(s, "bridge_pid", os.getpid()))
-            self.log(f"bridge started pid={os.getpid()}")
-
-            wake_file = self.sdir / "wake"
-            last_wake_mtime = 0.0
-
-            try:
-                while not self.stop_event.is_set():
-                    state = load_session(self.session_key)
-                    if state is None:
-                        break
-                    global_cfg = load_global_config()
-                    idle_limit = int(global_cfg.get("idle_timeout_seconds") or 1800)
-
-                    state = self._bootstrap_session(state, global_cfg) or state
-                    if state.thread_id and state.mode not in ("paused", "disabled"):
-                        self._ensure_watch_running(state, global_cfg)
-                        self._flush_outbox(state)
-                        process_pending_children(state)
-
-                    pending = list_pending_files(self.session_key)
-                    if not pending and (time.time() - state.last_activity_ts) > idle_limit:
-                        self.log("idle timeout reached with empty outbox; exiting cleanly")
-                        break
-
-                    # Poll wake file + sleep briefly.
-                    self.wake_event.wait(timeout=0.5)
-                    self.wake_event.clear()
-                    try:
-                        if wake_file.is_file():
-                            mtime = wake_file.stat().st_mtime
-                            if mtime != last_wake_mtime:
-                                last_wake_mtime = mtime
-                    except OSError:
-                        pass
-            finally:
-                self._shutdown_children()
-                update_session(
-                    self.session_key,
-                    lambda s: setattr(s, "bridge_pid", None) if s.bridge_pid == os.getpid() else None,
-                )
-                self.log("bridge stopped")
-            return 0
+            time.sleep(0.1)
 
 
 def ensure_bridge_running(session_key: str) -> Optional[int]:
@@ -669,7 +675,8 @@ def ensure_bridge_running(session_key: str) -> Optional[int]:
     bridge_bin = repo_root / "bin" / "delta-bridge"
     sdir = session_dir_for(session_key)
     env = dict(os.environ)
-    env.setdefault("DELTA_BRIDGE_DATA", str(sdir.parent.parent))
+    env.pop("PLUGIN_DATA", None)
+    env["DELTA_BRIDGE_DATA"] = str(sdir.parent.parent)
 
     log_path = sdir / "bridge.log"
     with log_path.open("a", encoding="utf-8") as log_handle:
@@ -687,17 +694,31 @@ def ensure_bridge_running(session_key: str) -> Optional[int]:
 
 
 def stop_bridge(session_key: str, *, wait_seconds: float = 10.0) -> None:
-    """Ask a session's `delta-bridge` to stop cleanly via SIGTERM and wait."""
+    """Ask a session's `delta-bridge` to stop cleanly via SIGTERM, escalating to SIGKILL."""
     state = load_session(session_key)
     if not state or not is_pid_alive(state.bridge_pid):
+        if state and state.bridge_pid is not None:
+            update_session(session_key, lambda s: setattr(s, "bridge_pid", None))
         return
     pid = int(state.bridge_pid)  # type: ignore[arg-type]
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
+        update_session(session_key, lambda s: setattr(s, "bridge_pid", None) if s.bridge_pid == pid else None)
         return
     deadline = time.time() + wait_seconds
     while time.time() < deadline:
         if not is_pid_alive(pid):
+            update_session(session_key, lambda s: setattr(s, "bridge_pid", None) if s.bridge_pid == pid else None)
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    kill_deadline = time.time() + 2.0
+    while time.time() < kill_deadline:
+        if not is_pid_alive(pid):
             break
         time.sleep(0.1)
+    update_session(session_key, lambda s: setattr(s, "bridge_pid", None) if s.bridge_pid == pid else None)

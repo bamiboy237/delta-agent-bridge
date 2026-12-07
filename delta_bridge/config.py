@@ -24,7 +24,6 @@ def data_dir() -> Path:
     """Resolve persistent plugin state directory."""
     raw = (
         os.environ.get("DELTA_BRIDGE_DATA")
-        or os.environ.get("PLUGIN_DATA")
         or os.path.expanduser("~/.local/state/delta-agent-bridge")
     )
     path = Path(os.path.expanduser(raw))

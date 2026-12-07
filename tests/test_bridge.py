@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from delta_bridge.bridge import BridgeCoordinator, ensure_bridge_running
+from delta_bridge.bridge import BridgeCoordinator, ensure_bridge_running, stop_bridge
 from delta_bridge.config import load_global_config, save_global_config
 from delta_bridge.outbox import enqueue_update, list_pending_files
 from delta_bridge.state import (
@@ -151,6 +151,36 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(pid, 999999)
         popen_mock.assert_called_once()
         self.assertTrue((session_dir_for(sess.session_key) / "bridge.log").is_file())
+
+    def test_stop_bridge_escalates_to_sigkill_and_clears_pid(self) -> None:
+        import signal as sig
+        from unittest.mock import patch
+
+        sess = get_or_create_session(
+            source="antigravity",
+            producer_name="Antigravity",
+            external_id="kill-1",
+            cwd=str(self.tmp_path),
+            sync_mode="private",
+        )
+        from delta_bridge.state import update_session
+
+        update_session(sess.session_key, lambda s: setattr(s, "bridge_pid", 424242))
+        alive_calls = [True, False]
+
+        def _fake_alive(_pid):
+            return alive_calls.pop(0) if alive_calls else False
+
+        with patch("delta_bridge.bridge.is_pid_alive", side_effect=_fake_alive), patch(
+            "delta_bridge.bridge.os.kill"
+        ) as kill_mock, patch("delta_bridge.bridge.time.sleep", return_value=None):
+            stop_bridge(sess.session_key, wait_seconds=0.0)
+
+        self.assertEqual(kill_mock.call_args_list[0][0], (424242, sig.SIGTERM))
+        self.assertEqual(kill_mock.call_args_list[1][0], (424242, sig.SIGKILL))
+        reloaded = load_session(sess.session_key)
+        assert reloaded is not None
+        self.assertIsNone(reloaded.bridge_pid)
 
 
 if __name__ == "__main__":

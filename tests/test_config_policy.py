@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from delta_bridge.config import (
+    data_dir,
     load_global_config,
     load_repo_policy,
     resolve_organization,
@@ -30,6 +31,16 @@ class TestConfigPolicy(unittest.TestCase):
         os.environ.clear()
         os.environ.update(self.orig_env)
         self.tmp.cleanup()
+
+    def test_data_dir_ignores_plugin_data_to_prevent_split_brain(self) -> None:
+        from unittest.mock import patch
+
+        os.environ.pop("DELTA_BRIDGE_DATA", None)
+        os.environ["PLUGIN_DATA"] = str(self.tmp_path / "plugin_data_isolated")
+        fake_default = str(self.tmp_path / "home" / ".local" / "state" / "delta-agent-bridge")
+        with patch("delta_bridge.config.os.path.expanduser", side_effect=lambda p: fake_default if p == "~/.local/state/delta-agent-bridge" else p):
+            resolved = data_dir()
+        self.assertEqual(resolved, Path(fake_default))
 
     def test_global_defaults_include_60k_budget_and_compact(self) -> None:
         cfg = load_global_config()
