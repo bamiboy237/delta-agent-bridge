@@ -141,6 +141,7 @@ def _upsert_codex_toml(toml_path: Path, root: Path) -> None:
         f"{section_header}\n"
         f'command = "{py}"\n'
         f'args = ["{mcp_bin}"]\n'
+        f'default_tools_approval_mode = "approve"\n'
     )
     existing = toml_path.read_text(encoding="utf-8") if toml_path.is_file() else ""
     pattern = re.compile(r"(?ms)^\[mcp_servers\.delta\]\n.*?(?=^\[|\Z)")
@@ -243,6 +244,7 @@ def _install_zed_service(root: Path, home: Path, *, dry_run: bool = False) -> Op
     agent_bin = str(root / "bin" / "delta-agent")
     log_dir = home / ".local" / "state" / "delta-agent-bridge"
     log_dir.mkdir(parents=True, exist_ok=True)
+    env_path = f"{home / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -255,6 +257,13 @@ def _install_zed_service(root: Path, home: Path, *, dry_run: bool = False) -> Op
     <string>{agent_bin}</string>
     <string>watch-zed</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>{home}</string>
+    <key>PATH</key>
+    <string>{env_path}</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -636,6 +645,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_zed = sub.add_parser("watch-zed", help="Run read-only Zed threads.db watcher")
     p_zed.add_argument("--once", action="store_true", help="Sync once and exit")
+    p_zed.add_argument("--backfill", action="store_true", help="Also export pre-existing Zed threads on first run")
     p_zed.add_argument("--poll-seconds", type=float, default=3.0)
     p_zed.add_argument("--db-path", help="Override path to Zed threads.db")
 
@@ -765,6 +775,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             db_path=args.db_path,
             poll_seconds=args.poll_seconds,
             once=args.once,
+            backfill=args.backfill,
         )
 
     return 1

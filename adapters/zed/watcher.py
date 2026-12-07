@@ -44,16 +44,19 @@ def sync_zed_once(
     *,
     db_path: Optional[str] = None,
     spawn_bridge: bool = True,
+    backfill: bool = False,
 ) -> Dict[str, Any]:
     """Scan Zed's `threads.db` once and enqueue new messages for updated threads."""
     resolved_db = db_path or default_zed_db_path()
     if not resolved_db or not os.path.isfile(resolved_db):
-        return {"db_path": resolved_db, "synced_threads": 0, "enqueued_records": 0}
+        return {"db_path": resolved_db, "baselined_threads": 0, "synced_threads": 0, "enqueued_records": 0}
 
     global_cfg = load_global_config()
     if global_cfg.get("auto_record") is False:
-        return {"db_path": resolved_db, "synced_threads": 0, "enqueued_records": 0}
+        return {"db_path": resolved_db, "baselined_threads": 0, "synced_threads": 0, "enqueued_records": 0}
 
+    state_file = data_dir() / "zed_state.json"
+    is_first_run = not state_file.is_file()
     zed_state = _load_zed_state()
     watermarks: Dict[str, str] = {}
     for tid, entry in zed_state.items():
@@ -62,6 +65,25 @@ def sync_zed_once(
 
     reader = ZedThreadReader(resolved_db)
     updated_rows = reader.list_updated_threads(watermarks)
+
+    if is_first_run and not backfill:
+        for item in updated_rows:
+            tid = item["id"]
+            messages = item["thread"].get("messages")
+            msg_count = len(messages) if isinstance(messages, list) else 0
+            zed_state[tid] = {
+                "updated_at": item["updated_at"],
+                "exported_count": msg_count,
+                "session_key": session_key_for(SOURCE, tid),
+            }
+        _save_zed_state(zed_state)
+        return {
+            "db_path": resolved_db,
+            "baselined_threads": len(updated_rows),
+            "synced_threads": 0,
+            "enqueued_records": 0,
+        }
+
     synced_threads = 0
     enqueued_records = 0
 
@@ -128,6 +150,7 @@ def sync_zed_once(
     _save_zed_state(zed_state)
     return {
         "db_path": resolved_db,
+        "baselined_threads": 0,
         "synced_threads": synced_threads,
         "enqueued_records": enqueued_records,
     }
@@ -138,10 +161,11 @@ def run_zed_watcher(
     db_path: Optional[str] = None,
     poll_seconds: float = 3.0,
     once: bool = False,
+    backfill: bool = False,
 ) -> int:
     """Poll `threads.db` mtime in read-only mode until terminated (or once)."""
     if once:
-        sync_zed_once(db_path=db_path, spawn_bridge=True)
+        sync_zed_once(db_path=db_path, spawn_bridge=True, backfill=backfill)
         return 0
 
     stop = False
@@ -158,6 +182,7 @@ def run_zed_watcher(
         if not acquired:
             return 0
         last_sig: Optional[tuple] = None
+        first_poll = True
         while not stop:
             resolved = db_path or default_zed_db_path()
             if resolved and os.path.isfile(resolved):
@@ -169,9 +194,14 @@ def run_zed_watcher(
                 )
                 if sig != last_sig:
                     try:
-                        sync_zed_once(db_path=resolved, spawn_bridge=True)
+                        sync_zed_once(
+                            db_path=resolved,
+                            spawn_bridge=True,
+                            backfill=backfill if first_poll else False,
+                        )
                     except Exception:
                         pass
                     last_sig = sig
+                    first_poll = False
             time.sleep(max(0.5, poll_seconds))
     return 0

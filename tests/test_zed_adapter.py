@@ -81,18 +81,44 @@ class TestZedAdapter(unittest.TestCase):
         con.commit()
         con.close()
 
-    def test_read_plain_and_sync_incremental(self) -> None:
+    def test_first_run_baselines_and_subsequent_update_syncs(self) -> None:
         db_path = self.tmp_path / "threads.db"
         self._create_zed_db(db_path, use_zstd=False)
 
-        res1 = sync_zed_once(db_path=str(db_path), spawn_bridge=False)
+        # Default first run baselines existing threads without exporting history
+        base_res = sync_zed_once(db_path=str(db_path), spawn_bridge=False, backfill=False)
+        self.assertEqual(base_res["baselined_threads"], 1)
+        self.assertEqual(base_res["synced_threads"], 0)
+        key = session_key_for("zed", "zed-t1")
+        self.assertEqual(len(list_pending_files(key)), 0)
+
+        # Appending a new message & bumping updated_at syncs only the new message
+        con = sqlite3.connect(str(db_path))
+        row_data = con.execute("SELECT data FROM threads WHERE id='zed-t1'").fetchone()[0]
+        obj = json.loads(bytes(row_data).decode("utf-8"))
+        obj["messages"].append({"User": {"id": "u2", "content": [{"Text": "Add index on user_id"}]}})
+        con.execute(
+            "UPDATE threads SET updated_at=?, data=? WHERE id='zed-t1'",
+            ("2026-12-06T12:05:00Z", json.dumps(obj).encode("utf-8")),
+        )
+        con.commit()
+        con.close()
+
+        inc_res = sync_zed_once(db_path=str(db_path), spawn_bridge=False)
+        self.assertEqual(inc_res["synced_threads"], 1)
+        self.assertEqual(inc_res["enqueued_records"], 2)  # title + new user message
+
+        # Repeat with unchanged watermark does nothing
+        noop_res = sync_zed_once(db_path=str(db_path), spawn_bridge=False)
+        self.assertEqual(noop_res["synced_threads"], 0)
+
+    def test_backfill_exports_existing_threads(self) -> None:
+        db_path = self.tmp_path / "threads_backfill.db"
+        self._create_zed_db(db_path, use_zstd=False)
+
+        res1 = sync_zed_once(db_path=str(db_path), spawn_bridge=False, backfill=True)
         self.assertEqual(res1["synced_threads"], 1)
         self.assertGreaterEqual(res1["enqueued_records"], 5)
-
-        # Second sync with unchanged watermark does nothing
-        res2 = sync_zed_once(db_path=str(db_path), spawn_bridge=False)
-        self.assertEqual(res2["synced_threads"], 0)
-        self.assertEqual(res2["enqueued_records"], 0)
 
         key = session_key_for("zed", "zed-t1")
         self.assertGreaterEqual(len(list_pending_files(key)), 5)

@@ -68,6 +68,7 @@ class TestRegistryInstaller(unittest.TestCase):
         self.assertTrue(is_agent_installed(spec, home=self.home))
         self.assertIn("[mcp_servers.other]", toml_path.read_text(encoding="utf-8"))
         self.assertIn("[mcp_servers.delta]", toml_path.read_text(encoding="utf-8"))
+        self.assertIn('default_tools_approval_mode = "approve"', toml_path.read_text(encoding="utf-8"))
         self.assertIn("echo hi", hooks_path.read_text(encoding="utf-8"))
         self.assertIn("delta-hook --adapter codex", hooks_path.read_text(encoding="utf-8"))
 

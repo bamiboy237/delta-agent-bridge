@@ -54,6 +54,11 @@ lean and session state stays consistent.
 
 ## 4. Cross-Agent Messaging & Hookless Clients (Zed / ChatGPT Dots / Cursor)
 
+- **Post/type a message in a Delta thread:** Call `post_thread_update` with
+  `thread` and `message` to write a message directly into that thread's
+  transcript (works in every host, including Codex, Zed, and ChatGPT Dots),
+  or call `send_to_thread` to send a message and trigger the recipient
+  thread's agent.
 - **Message another agent's thread:** Call `send_to_thread` with
   `target_thread` and `message` (uses the current thread as `--from` when active).
 - **Pull unread updates manually:** Call `get_unread_updates` if your host does
