@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Entrypoint for host lifecycle hooks (`--adapter antigravity|codex`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="delta-hook")
+    parser.add_argument("--adapter", required=True, choices=["antigravity", "codex"])
+    args = parser.parse_args()
+
+    raw = sys.stdin.read().strip()
+    if not raw:
+        sys.stdout.write("{}\n")
+        return 0
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        sys.stdout.write("{}\n")
+        return 0
+    if not isinstance(payload, dict):
+        sys.stdout.write("{}\n")
+        return 0
+
+    try:
+        if args.adapter == "antigravity":
+            from adapters.antigravity.hooks import handle_hook
+        else:
+            from adapters.codex.hooks import handle_hook
+        result = handle_hook(payload)
+    except Exception:  # noqa: BLE001 - hooks fail open
+        result = {}
+
+    sys.stdout.write(json.dumps(result or {}, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

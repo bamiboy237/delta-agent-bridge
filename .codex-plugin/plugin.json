@@ -1,0 +1,7 @@
+{
+  "name": "delta",
+  "version": "0.2.0",
+  "description": "Bidirectional Delta thread bridge for Codex CLI and other coding agents.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

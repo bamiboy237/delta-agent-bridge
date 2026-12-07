@@ -1,0 +1,12 @@
+{
+  "name": "delta",
+  "displayName": "Delta",
+  "version": "0.2.0",
+  "description": "Bidirectional Delta thread bridge for Antigravity, Codex, Zed, ChatGPT Dots, and MCP agents.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List my recent Delta threads and pick up the latest one",
+    "Share this session to Delta and give me the link",
+    "Join this Delta thread URL and summarize what changed"
+  ]
+}

@@ -1,0 +1,603 @@
+"""Per-session background coordinator owning mounts, thread watch, and outbox flushing."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .cli import (
+    DeltaCliError,
+    DeltaError,
+    check_contract,
+    find_delta_bin,
+    thread_append,
+    thread_create,
+    thread_status,
+    worktree_attach,
+    worktree_create,
+    worktree_list,
+)
+from .config import load_global_config, resolve_organization, resolve_sync_mode
+from .outbox import (
+    delete_confirmed_files,
+    list_pending_files,
+    pack_batch,
+    parse_append_receipts,
+)
+from .remote_view import RemoteView
+from .state import (
+    SessionState,
+    acquire_shared_mount,
+    append_inbox_entry,
+    is_pid_alive,
+    load_session,
+    locked_file,
+    lookup_child_mapping,
+    release_shared_mount,
+    session_dir_for,
+    update_session,
+)
+from .subagents import process_pending_children
+
+
+class BridgeCoordinator:
+    """Runs the lifecycle loop for a single session."""
+
+    def __init__(self, session_key: str) -> None:
+        self.session_key = session_key
+        self.sdir = session_dir_for(session_key)
+        self.log_path = self.sdir / "bridge.log"
+        self.stop_event = threading.Event()
+        self.wake_event = threading.Event()
+        self.mount_proc: Optional[subprocess.Popen[str]] = None
+        self.watch_proc: Optional[subprocess.Popen[str]] = None
+        self.watch_thread: Optional[threading.Thread] = None
+        self.remote_view: Optional[RemoteView] = None
+        self._owns_checkout_mount = False
+        self._mounted_repo_root: Optional[str] = None
+        self._reload_notice_sent = False
+        self._next_status_probe = 0.0
+        self._next_flush_retry = 0.0
+        self._backoff_seconds = 1.0
+
+    def log(self, msg: str) -> None:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        line = f"[{stamp}] {msg}\n"
+        try:
+            with self.log_path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+        except OSError:
+            pass
+
+    def _handle_sigusr1(self, _signum: int, _frame: Any) -> None:
+        self.wake_event.set()
+
+    def _handle_stop(self, _signum: int, _frame: Any) -> None:
+        self.stop_event.set()
+        self.wake_event.set()
+
+    def _is_delta_managed_checkout(self, repo_root: str) -> Optional[str]:
+        """Return existing worktree ref if `repo_root` is already mounted by Delta."""
+        try:
+            entries = worktree_list(cwd=repo_root)
+        except DeltaError:
+            return None
+        if not isinstance(entries, list):
+            return None
+        real_root = os.path.realpath(repo_root)
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            for field in ("checkout", "directory", "path", "mounted_path"):
+                val = item.get(field)
+                if isinstance(val, str) and os.path.realpath(val) == real_root:
+                    return str(item.get("reference") or item.get("id") or "")
+        return None
+
+    def _find_reusable_worktree_ref(self, repo_root: str) -> Optional[str]:
+        try:
+            entries = worktree_list(cwd=repo_root)
+        except DeltaError:
+            return None
+        if not isinstance(entries, list):
+            return None
+        real_root = os.path.realpath(repo_root)
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            for field in ("checkout", "directory", "path", "source_path"):
+                val = item.get(field)
+                if isinstance(val, str) and os.path.realpath(val) == real_root:
+                    ref = item.get("reference")
+                    if isinstance(ref, str) and ref:
+                        return ref
+        return None
+
+    def _start_existing_checkout_mount(self, state: SessionState) -> None:
+        if not state.repo_root or not state.thread_id or self.mount_proc is not None:
+            return
+        real_root = os.path.realpath(state.repo_root)
+        shared = acquire_shared_mount(real_root, self.session_key)
+        if shared.get("reused") and shared.get("worktree_ref"):
+            ref = str(shared["worktree_ref"])
+            try:
+                worktree_attach(ref, state.thread_id, cwd=real_root)
+            except DeltaError as exc:
+                self.log(f"worktree attach reuse warning: {exc}")
+            self._mounted_repo_root = real_root
+            update_session(self.session_key, lambda s: setattr(s, "worktree_ref", ref))
+            return
+
+        ref = state.worktree_ref or self._find_reusable_worktree_ref(real_root)
+        if not ref:
+            created = worktree_create(real_root, cwd=real_root)
+            ref = str(created.get("reference") or "")
+        if not ref:
+            return
+        worktree_attach(ref, state.thread_id, cwd=real_root)
+        delta_bin = find_delta_bin()
+        proc = subprocess.Popen(
+            [delta_bin, "--json", "worktree", "mount", ref, real_root, "--existing-checkout"],
+            cwd=real_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        # Wait briefly for ready JSON line if emitted.
+        if proc.stdout:
+            try:
+                ready_line = proc.stdout.readline().strip()
+                if ready_line:
+                    self.log(f"worktree mount ready: {ready_line[:200]}")
+            except OSError:
+                pass
+        self.mount_proc = proc
+        self._owns_checkout_mount = True
+        self._mounted_repo_root = real_root
+        acquire_shared_mount(real_root, self.session_key, worktree_ref=ref, mount_pid=proc.pid)
+        update_session(self.session_key, lambda s: setattr(s, "worktree_ref", ref))
+
+    def _start_joined_mount(self, thread_ref: str, owner: str) -> Optional[subprocess.Popen[str]]:
+        delta_bin = find_delta_bin()
+        proc = subprocess.Popen(
+            [delta_bin, "--json", "thread", "mount", thread_ref, "--owner", owner, "--join"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.time() + 15.0
+        if proc.stdout:
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    err = proc.stderr.read() if proc.stderr else ""
+                    raise DeltaError(f"thread mount exited early ({proc.returncode}): {err.strip()}")
+                line = proc.stdout.readline().strip()
+                if not line:
+                    time.sleep(0.05)
+                    continue
+                try:
+                    info = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(info, dict):
+                    directory = info.get("directory")
+                    checkouts = info.get("checkouts") if isinstance(info.get("checkouts"), list) else []
+                    if isinstance(directory, str) and directory:
+                        def _apply(s: SessionState) -> None:
+                            s.mounted_dir = directory
+                            s.checkouts = checkouts
+                        update_session(self.session_key, _apply)
+                        self.log(f"joined thread mounted at {directory}")
+                        return proc
+        return proc
+
+    def _bootstrap_session(self, state: SessionState, global_cfg: Dict[str, Any]) -> Optional[SessionState]:
+        try:
+            check_contract(cwd=state.cwd)
+        except DeltaError as exc:
+            update_session(self.session_key, lambda s: setattr(s, "last_error", str(exc)))
+            self.log(f"contract check failed: {exc}")
+            return None
+
+        if state.mode in ("paused", "disabled"):
+            return state
+
+        if state.mode == "joined":
+            target = state.share_link or state.thread_id
+            if not target:
+                return state
+            if self.mount_proc is None or self.mount_proc.poll() is not None:
+                try:
+                    self.mount_proc = self._start_joined_mount(target, state.external_id)
+                except DeltaError as exc:
+                    update_session(self.session_key, lambda s: setattr(s, "last_error", str(exc)))
+                    self.log(f"joined mount error: {exc}")
+            return load_session(self.session_key)
+
+        # Recorded mode: check repo policy first.
+        sync_mode = resolve_sync_mode(state.repo_root, global_cfg)
+        if sync_mode == "manual" and not state.thread_id:
+            return state
+
+        if not state.thread_id:
+            child_mapping = lookup_child_mapping(state.external_id)
+            if child_mapping and child_mapping.get("child_reference"):
+                ref = str(child_mapping["child_reference"])
+                def _bind_child(s: SessionState) -> None:
+                    s.thread_id = ref
+                    s.parent_thread_id = str(child_mapping.get("parent_thread_id") or "")
+                update_session(self.session_key, _bind_child)
+                state = load_session(self.session_key) or state
+            else:
+                org_id = state.org_id or resolve_organization(state.repo_root, global_cfg, cwd=state.cwd)
+                if not org_id:
+                    msg = "No Delta organization selected. Run `delta org switch <ORG_ID>` or configure `default_organization`."
+                    update_session(self.session_key, lambda s: setattr(s, "last_error", msg))
+                    self.log(msg)
+                    return None
+                visibility = "organization" if sync_mode == "team" else "private"
+                try:
+                    created = thread_create(
+                        source=state.source,
+                        external_id=state.external_id,
+                        organization=org_id,
+                        visibility=visibility,
+                        cwd=state.cwd,
+                    )
+                    tid = str(created.get("thread_id") or created.get("id") or "")
+                    if tid:
+                        def _bind(s: SessionState) -> None:
+                            s.thread_id = tid
+                            s.org_id = org_id
+                            s.sync_mode = sync_mode
+                            s.last_error = None
+                        update_session(self.session_key, _bind)
+                        state = load_session(self.session_key) or state
+                        self.log(f"created/bound thread {tid} ({visibility})")
+                except DeltaError as exc:
+                    update_session(self.session_key, lambda s: setattr(s, "last_error", str(exc)))
+                    self.log(f"thread_create error: {exc}")
+                    return None
+
+        if state.thread_id and state.repo_root and not state.parent_thread_id:
+            if not self._is_delta_managed_checkout(state.repo_root):
+                try:
+                    self._start_existing_checkout_mount(state)
+                except DeltaError as exc:
+                    self.log(f"checkout mount error: {exc}")
+            else:
+                update_session(self.session_key, lambda s: setattr(s, "delta_managed_checkout", True))
+
+        return load_session(self.session_key)
+
+    def _ensure_watch_running(self, state: SessionState, global_cfg: Dict[str, Any]) -> None:
+        if not state.thread_id or state.mode in ("paused", "disabled"):
+            return
+        if self.watch_thread and self.watch_thread.is_alive():
+            return
+
+        budget = int(global_cfg.get("inbound_budget_chars") or 60_000)
+        self.remote_view = RemoteView(self.session_key, state.thread_id, budget_chars=budget)
+        delta_bin = find_delta_bin()
+        cmd = [
+            delta_bin,
+            "--json",
+            "thread",
+            "watch",
+            state.thread_id,
+            "--source",
+            state.source,
+            "--external-id",
+            state.external_id,
+            "--participate",
+            state.producer_name,
+            "--owner-pid",
+            str(os.getpid()),
+        ]
+        try:
+            self.watch_proc = subprocess.Popen(
+                cmd,
+                cwd=state.cwd if state.cwd and os.path.isdir(state.cwd) else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as exc:
+            self.log(f"failed to start thread watch: {exc}")
+            return
+
+        proc = self.watch_proc
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            assert self.remote_view is not None
+            for raw_line in proc.stdout:
+                if self.stop_event.is_set():
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    frame = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                res = self.remote_view.handle_frame(frame)
+                if res.get("superseded_turn") is not None:
+                    turn_seq = int(res["superseded_turn"])
+                    def _mark_sup(s: SessionState) -> None:
+                        if turn_seq not in s.superseded_turns:
+                            s.superseded_turns.append(turn_seq)
+                    update_session(self.session_key, _mark_sup)
+                    self.log(f"turn {turn_seq} superseded by collaborator")
+                if res.get("worktrees_changed"):
+                    self._handle_worktrees_changed()
+                if res.get("flush_inbox"):
+                    count = self.remote_view.flush_to_inbox()
+                    if count:
+                        self.log(f"queued {count} remote inbox item(s)")
+            proc.wait()
+
+        self.watch_thread = threading.Thread(target=_reader, daemon=True)
+        self.watch_thread.start()
+
+    def _handle_worktrees_changed(self) -> None:
+        state = load_session(self.session_key)
+        if not state or state.mode != "joined":
+            return
+        target = state.share_link or state.thread_id
+        if not target:
+            return
+        old_proc = self.mount_proc
+        try:
+            new_proc = self._start_joined_mount(target, state.external_id)
+            self.mount_proc = new_proc
+            append_inbox_entry(
+                self.session_key,
+                {
+                    "type": "notice",
+                    "model": f"[Delta] Thread worktrees changed. Updated mount directory is `{load_session(self.session_key).mounted_dir}`.",  # type: ignore[union-attr]
+                    "user_markdown": "*(Delta thread worktrees updated)*",
+                },
+            )
+            if old_proc and old_proc.poll() is None:
+                old_proc.terminate()
+                try:
+                    old_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    old_proc.kill()
+        except DeltaError as exc:
+            self.log(f"remount after worktrees event failed: {exc}")
+
+    def _flush_outbox(self, state: SessionState) -> None:
+        if not state.thread_id or state.mode in ("paused", "disabled"):
+            return
+        now = time.time()
+        if state.reload_required:
+            if now < self._next_status_probe:
+                return
+            self._next_status_probe = now + 15.0
+            try:
+                st = thread_status(
+                    state.thread_id,
+                    source=state.source,
+                    external_id=state.external_id,
+                    cwd=state.cwd,
+                )
+                upload = st.get("upload") if isinstance(st.get("upload"), dict) else {}
+                if upload.get("state") != "failed":
+                    def _clear_reload(s: SessionState) -> None:
+                        s.reload_required = False
+                        s.last_error = None
+                    update_session(self.session_key, _clear_reload)
+                    self._reload_notice_sent = False
+                    self.log("reload_required resolved; resuming flush")
+                else:
+                    return
+            except DeltaError:
+                return
+
+        if now < self._next_flush_retry:
+            return
+
+        pending = list_pending_files(self.session_key)
+        if not pending:
+            self._backoff_seconds = 1.0
+            return
+
+        while pending and not self.stop_event.is_set():
+            try:
+                payload, records, files = pack_batch(pending)
+            except DeltaError as exc:
+                update_session(self.session_key, lambda s: setattr(s, "last_error", str(exc)))
+                self.log(f"outbox pack error: {exc}")
+                return
+            if not records:
+                break
+            try:
+                stdout = thread_append(
+                    state.thread_id,
+                    source=state.source,
+                    external_id=state.external_id,
+                    producer_name=state.producer_name,
+                    jsonl_payload=payload,
+                    acknowledge="local",
+                    cwd=state.cwd,
+                )
+                confirmed, fenced_turns = parse_append_receipts(stdout, state.thread_id, records)
+                if confirmed > 0:
+                    delete_confirmed_files(files[:confirmed])
+                if fenced_turns:
+                    def _mark_fenced(s: SessionState) -> None:
+                        for t in fenced_turns:
+                            if t not in s.fenced_turns:
+                                s.fenced_turns.append(t)
+                    update_session(self.session_key, _mark_fenced)
+                self._backoff_seconds = 1.0
+                if confirmed < len(records):
+                    break
+                pending = list_pending_files(self.session_key)
+            except DeltaCliError as exc:
+                if exc.code == "reload_required" or "reload_required" in str(exc).lower():
+                    def _set_reload(s: SessionState) -> None:
+                        s.reload_required = True
+                        s.last_error = str(exc)
+                    update_session(self.session_key, _set_reload)
+                    if not self._reload_notice_sent:
+                        append_inbox_entry(
+                            self.session_key,
+                            {
+                                "type": "notice",
+                                "model": (
+                                    "[Delta] Sync paused (`reload_required`): remote thread diverged while offline. "
+                                    "Open the thread in Delta and choose Fork & Restore or Discard Changes, or run "
+                                    "`delta thread fork` then `delta thread discard --force`."
+                                ),
+                                "user_markdown": "**Delta sync paused (`reload_required`):** resolve the offline conflict in Delta (`Fork & Restore` or `Discard Changes`).",
+                            },
+                        )
+                        self._reload_notice_sent = True
+                    return
+                if exc.retryable:
+                    delay = (exc.retry_after_ms / 1000.0) if exc.retry_after_ms else self._backoff_seconds
+                    self._next_flush_retry = time.time() + min(60.0, delay)
+                    self._backoff_seconds = min(60.0, self._backoff_seconds * 2.0)
+                    return
+                update_session(self.session_key, lambda s: setattr(s, "last_error", str(exc)))
+                self.log(f"non-retryable append failure: {exc}")
+                return
+            except DeltaError as exc:
+                update_session(self.session_key, lambda s: setattr(s, "last_error", str(exc)))
+                self.log(f"append failure: {exc}")
+                return
+
+    def _shutdown_children(self) -> None:
+        for proc in (self.watch_proc, self.mount_proc):
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        for proc in (self.watch_proc, self.mount_proc):
+            if not proc:
+                continue
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except OSError:
+                        pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        if self._mounted_repo_root:
+            release_shared_mount(self._mounted_repo_root, self.session_key)
+            self._mounted_repo_root = None
+
+    def run(self) -> int:
+        with locked_file(self.sdir / "bridge.lock", blocking=False) as acquired:
+            if not acquired:
+                return 0
+
+            signal.signal(signal.SIGUSR1, self._handle_sigusr1)
+            signal.signal(signal.SIGTERM, self._handle_stop)
+            signal.signal(signal.SIGINT, self._handle_stop)
+
+            update_session(self.session_key, lambda s: setattr(s, "bridge_pid", os.getpid()))
+            self.log(f"bridge started pid={os.getpid()}")
+
+            wake_file = self.sdir / "wake"
+            last_wake_mtime = 0.0
+
+            try:
+                while not self.stop_event.is_set():
+                    state = load_session(self.session_key)
+                    if state is None:
+                        break
+                    global_cfg = load_global_config()
+                    idle_limit = int(global_cfg.get("idle_timeout_seconds") or 1800)
+
+                    state = self._bootstrap_session(state, global_cfg) or state
+                    if state.thread_id and state.mode not in ("paused", "disabled"):
+                        self._ensure_watch_running(state, global_cfg)
+                        self._flush_outbox(state)
+                        process_pending_children(state)
+
+                    pending = list_pending_files(self.session_key)
+                    if not pending and (time.time() - state.last_activity_ts) > idle_limit:
+                        self.log("idle timeout reached with empty outbox; exiting cleanly")
+                        break
+
+                    # Poll wake file + sleep briefly.
+                    self.wake_event.wait(timeout=0.5)
+                    self.wake_event.clear()
+                    try:
+                        if wake_file.is_file():
+                            mtime = wake_file.stat().st_mtime
+                            if mtime != last_wake_mtime:
+                                last_wake_mtime = mtime
+                    except OSError:
+                        pass
+            finally:
+                self._shutdown_children()
+                update_session(
+                    self.session_key,
+                    lambda s: setattr(s, "bridge_pid", None) if s.bridge_pid == os.getpid() else None,
+                )
+                self.log("bridge stopped")
+            return 0
+
+
+def ensure_bridge_running(session_key: str) -> Optional[int]:
+    """Spawn `bin/delta-bridge` detached if not already running for `session_key`."""
+    state = load_session(session_key)
+    if state and is_pid_alive(state.bridge_pid):
+        return state.bridge_pid
+
+    repo_root = Path(__file__).resolve().parent.parent
+    bridge_bin = repo_root / "bin" / "delta-bridge"
+    env = dict(os.environ)
+    env.setdefault("DELTA_BRIDGE_DATA", str(session_dir_for(session_key).parent.parent))
+
+    proc = subprocess.Popen(
+        [sys.executable, str(bridge_bin), "--session-key", session_key],
+        cwd=str(repo_root),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    update_session(session_key, lambda s: setattr(s, "bridge_pid", proc.pid))
+    return proc.pid
+
+
+def stop_bridge(session_key: str, *, wait_seconds: float = 10.0) -> None:
+    """Ask a session's `delta-bridge` to stop cleanly via SIGTERM and wait."""
+    state = load_session(session_key)
+    if not state or not is_pid_alive(state.bridge_pid):
+        return
+    pid = int(state.bridge_pid)  # type: ignore[arg-type]
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        if not is_pid_alive(pid):
+            break
+        time.sleep(0.1)

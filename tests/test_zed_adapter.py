@@ -1,0 +1,120 @@
+"""Tests for Zed read-only SQLite threads.db reader and watcher."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from adapters.zed.reader import ZedThreadReader, find_zstd_bin, translate_zed_messages
+from adapters.zed.watcher import sync_zed_once
+from delta_bridge.outbox import list_pending_files
+from delta_bridge.state import session_key_for
+
+
+class TestZedAdapter(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.orig_env = dict(os.environ)
+        os.environ["DELTA_BRIDGE_DATA"] = str(self.tmp_path / "data")
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self.orig_env)
+        self.tmp.cleanup()
+
+    def _create_zed_db(self, db_path: Path, *, use_zstd: bool) -> None:
+        repo_dir = self.tmp_path / "repo"
+        repo_dir.mkdir(exist_ok=True)
+        thread_payload = {
+            "version": "0.3.0",
+            "title": "Debug SQL query",
+            "initial_project_snapshot": {"worktree_snapshots": [{"worktree_path": str(repo_dir)}]},
+            "messages": [
+                {"User": {"id": "u1", "content": [{"Text": "Why is the query slow?"}]}},
+                {
+                    "Agent": {
+                        "content": [
+                            {"Thinking": {"text": "Check indexes first"}},
+                            {"Text": "Let me inspect schema.sql."},
+                            {
+                                "ToolUse": {
+                                    "id": "call_1",
+                                    "name": "read_file",
+                                    "input": {"type": "json", "value": {"path": str(repo_dir / "schema.sql")}},
+                                }
+                            },
+                        ],
+                        "tool_results": {
+                            "call_1": {
+                                "tool_use_id": "call_1",
+                                "tool_name": "read_file",
+                                "is_error": False,
+                                "content": [{"Text": "CREATE TABLE events(id INT);"}],
+                            }
+                        },
+                    }
+                },
+            ],
+        }
+        raw = json.dumps(thread_payload).encode("utf-8")
+        data_type = "json"
+        if use_zstd:
+            zstd_bin = find_zstd_bin()
+            assert zstd_bin is not None
+            raw = subprocess.run([zstd_bin, "-c"], input=raw, capture_output=True, check=True).stdout
+            data_type = "zstd"
+
+        con = sqlite3.connect(str(db_path))
+        con.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT NOT NULL, updated_at TEXT NOT NULL, data_type TEXT NOT NULL, data BLOB NOT NULL, folder_paths TEXT)"
+        )
+        con.execute(
+            "INSERT INTO threads (id, summary, updated_at, data_type, data, folder_paths) VALUES (?, ?, ?, ?, ?, ?)",
+            ("zed-t1", "Debug SQL query", "2026-12-06T12:00:00Z", data_type, raw, str(repo_dir)),
+        )
+        con.commit()
+        con.close()
+
+    def test_read_plain_and_sync_incremental(self) -> None:
+        db_path = self.tmp_path / "threads.db"
+        self._create_zed_db(db_path, use_zstd=False)
+
+        res1 = sync_zed_once(db_path=str(db_path), spawn_bridge=False)
+        self.assertEqual(res1["synced_threads"], 1)
+        self.assertGreaterEqual(res1["enqueued_records"], 5)
+
+        # Second sync with unchanged watermark does nothing
+        res2 = sync_zed_once(db_path=str(db_path), spawn_bridge=False)
+        self.assertEqual(res2["synced_threads"], 0)
+        self.assertEqual(res2["enqueued_records"], 0)
+
+        key = session_key_for("zed", "zed-t1")
+        self.assertGreaterEqual(len(list_pending_files(key)), 5)
+
+    def test_read_zstd_if_available(self) -> None:
+        if not find_zstd_bin():
+            self.skipTest("zstd binary not installed")
+        db_path = self.tmp_path / "threads_zstd.db"
+        self._create_zed_db(db_path, use_zstd=True)
+        reader = ZedThreadReader(str(db_path))
+        rows = reader.list_updated_threads({})
+        self.assertEqual(len(rows), 1)
+        updates, count, title = translate_zed_messages(
+            "zed-t1",
+            rows[0]["thread"],
+            global_cfg={"record_detail": "compact", "include_thinking": True, "max_thinking_chars": 2048},
+            repo_root=rows[0]["repo_path"],
+        )
+        self.assertEqual(count, 2)
+        self.assertEqual(title, "Debug SQL query")
+        self.assertIn("synced via Git worktree", updates[-1]["content"][0]["content"]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()
