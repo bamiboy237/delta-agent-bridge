@@ -50,6 +50,14 @@ Chats do not create standalone Delta threads on startup by default (`default_syn
 
 Antigravity, Codex CLI, Cursor, Gemini CLI, and Claude Code expose these as skills, and MCP clients with prompt support (including Zed) also receive them via MCP `prompts/list` and `prompts/get`.
 
+## Participant registry & `@mention` wake-up
+
+Joined and recorded threads automatically register each agent under a stable handle (`@antigravity`, `@codex`, `@zed`, `@delta`, etc.) and track model switches silently without changing identity:
+
+- `list_thread_participants` / `register_participant`: Inspect or update agent handles, current and previous models, and wake capabilities.
+- `ping_agent`: Mention another participant (`@codex`, `@antigravity`, `@zed`, `@delta`) and wake headless runners (`agy --print`, `codex exec resume`, `claude -p`, or `delta thread send`) automatically, or queue inbox pings for inbox-only hosts (Zed).
+- `configure_auto_wake`: Per-thread controls for `auto_wake` (on by default), `wake_mode` (`read_only` default or opt-in `worktree_edit`), and `max_hops` (default `5`).
+
 ## Context & privacy
 
 - **Compact both ways:** Outbound (`record_detail: "compact"`) skips raw file-read dumps (since files sync via the Git worktree) and keeps command output tails bounded. Inbound (`inbound_budget_chars: 60000`) collapses remote tool bursts into one line, hides remote thinking from model context, and preserves the opening goal plus recent turns.

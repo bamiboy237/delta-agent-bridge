@@ -31,7 +31,15 @@ from .outbox import (
     pack_batch,
     parse_append_receipts,
 )
+from .participants import (
+    default_handle_for_source,
+    extract_mentions,
+    extract_ping_meta,
+    list_participants,
+    register_participant,
+)
 from .remote_view import RemoteView
+from .wake import wake_participant
 from .state import (
     SessionState,
     acquire_shared_mount,
@@ -275,11 +283,96 @@ class BridgeCoordinator:
             else:
                 update_session(self.session_key, lambda s: setattr(s, "delta_managed_checkout", True))
 
-        return load_session(self.session_key)
+        final_state = load_session(self.session_key)
+        if final_state and final_state.thread_id:
+            try:
+                register_participant(
+                    final_state.thread_id,
+                    source=final_state.source,
+                    producer_name=final_state.producer_name,
+                    external_id=final_state.external_id,
+                    session_key=final_state.session_key,
+                    cwd=final_state.cwd,
+                )
+            except DeltaError:
+                pass
+        return final_state
+
+    def _extract_item_text(self, item: Dict[str, Any]) -> str:
+        content = item.get("content")
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, dict):
+            txt = content.get("text")
+            return txt.strip() if isinstance(txt, str) else ""
+        if isinstance(content, list):
+            parts = [str(b.get("text")) for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)]
+            return "\n".join(parts).strip()
+        return ""
+
+    def _maybe_dispatch_mentions(self, state: SessionState, item: Dict[str, Any]) -> None:
+        if not state.thread_id:
+            return
+        text = self._extract_item_text(item)
+        if not text:
+            return
+        hop, from_handle = extract_ping_meta(text)
+        my_handle = default_handle_for_source(state.source)
+        if from_handle and from_handle == my_handle:
+            return
+
+        author = item.get("author") if isinstance(item.get("author"), dict) else {}
+        sender_name = str(
+            item.get("producer_name")
+            or author.get("name")
+            or item.get("producer")
+            or item.get("source")
+            or "Collaborator"
+        )
+        item_source = str(item.get("source") or item.get("producer") or "").strip().lower()
+        if item_source == state.source.lower() or sender_name.strip().lower() == state.producer_name.strip().lower():
+            return
+
+        reg = list_participants(state.thread_id)
+        if not reg.get("auto_wake", True):
+            return
+        mentions = extract_mentions(text, reg.get("participants") or {})
+        if my_handle not in mentions:
+            return
+
+        msg_id = str(item.get("id") or f"watch:{hash(text)}")
+
+        def _worker() -> None:
+            try:
+                outcome = wake_participant(
+                    state.thread_id or "",
+                    my_handle,
+                    sender_label=sender_name,
+                    sender_handle=from_handle,
+                    message_text=text,
+                    message_id=msg_id,
+                    hop=hop,
+                )
+                self.log(f"mention wake @{my_handle}: {outcome.get('status')} ({outcome.get('reason', 'ok')})")
+            except Exception as exc:
+                self.log(f"mention wake @{my_handle} error: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _ensure_watch_running(self, state: SessionState, global_cfg: Dict[str, Any]) -> None:
         if not state.thread_id or state.mode in ("paused", "disabled"):
             return
+        try:
+            register_participant(
+                state.thread_id,
+                source=state.source,
+                producer_name=state.producer_name,
+                external_id=state.external_id,
+                session_key=state.session_key,
+                cwd=state.cwd,
+            )
+        except DeltaError:
+            pass
         if self.watch_thread and self.watch_thread.is_alive():
             return
 
@@ -344,6 +437,10 @@ class BridgeCoordinator:
                     count = self.remote_view.flush_to_inbox()
                     if count:
                         self.log(f"queued {count} remote inbox item(s)")
+                    if self.remote_view.last_live_items:
+                        latest_state = load_session(self.session_key) or state
+                        for live_item in list(self.remote_view.last_live_items):
+                            self._maybe_dispatch_mentions(latest_state, live_item)
             proc.wait()
 
         self.watch_thread = threading.Thread(target=_reader, daemon=True)

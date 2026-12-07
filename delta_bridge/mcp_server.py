@@ -31,6 +31,16 @@ from .cli import (
 )
 from .config import load_global_config, resolve_organization, save_repo_policy
 from .outbox import delete_confirmed_files, enqueue_update, list_pending_files, pending_count
+from .participants import (
+    default_handle_for_source,
+    extract_ping_meta,
+    format_ping_marker,
+    format_roster_context,
+    get_participant,
+    list_participants,
+    register_participant as registry_register_participant,
+    update_thread_wake_settings,
+)
 from .state import (
     SessionState,
     drain_inbox,
@@ -45,6 +55,7 @@ from .state import (
     update_session,
     wake_bridge,
 )
+from .wake import wake_participant
 
 SERVER_NAME = "delta"
 SERVER_VERSION = __version__
@@ -990,6 +1001,15 @@ def handle_start_recording(args: Dict[str, Any]) -> Any:
         source, producer_name = _default_identity(args, sess)
         sess = _sync_session_producer(sess, source, producer_name)
     activated = _activate_manual_session(sess, visibility=visibility)
+    if activated.thread_id:
+        registry_register_participant(
+            activated.thread_id,
+            source=activated.source,
+            producer_name=activated.producer_name,
+            external_id=activated.external_id,
+            session_key=activated.session_key,
+            cwd=activated.cwd,
+        )
     return {
         "session_key": activated.session_key,
         "thread_id": activated.thread_id,
@@ -1128,6 +1148,16 @@ def handle_join_thread(args: Dict[str, Any]) -> Any:
         if latest.mounted_dir or latest.last_error:
             break
         time.sleep(0.15)
+
+    if latest.thread_id:
+        registry_register_participant(
+            latest.thread_id,
+            source=latest.source,
+            producer_name=latest.producer_name,
+            external_id=latest.external_id,
+            session_key=latest.session_key,
+            cwd=latest.cwd or cwd,
+        )
 
     return {
         "session_key": latest.session_key,
@@ -1368,6 +1398,150 @@ def handle_setup_repo(args: Dict[str, Any]) -> Any:
         "sync_mode": sync_mode,
         "organization_id": org_id,
     }
+
+
+def _resolve_target_thread(args: Dict[str, Any]) -> Tuple[str, Optional[SessionState], Optional[str]]:
+    sess = _resolve_session_from_args(args)
+    cwd = args.get("cwd") or (sess.cwd if sess else None)
+    explicit = args.get("thread")
+    if explicit is not None:
+        thread_id = _resolve_thread_id(_validate_nonempty_str(explicit, "thread"), cwd=cwd)
+        return thread_id, sess, cwd
+    if sess is not None and sess.thread_id:
+        return sess.thread_id, sess, cwd
+    raise DeltaError("No active thread in session; provide 'thread' or join/start recording first.")
+
+
+def handle_list_thread_participants(args: Dict[str, Any]) -> Any:
+    thread_id, _, _ = _resolve_target_thread(args)
+    doc = list_participants(thread_id)
+    return {
+        **doc,
+        "roster_summary": format_roster_context(thread_id),
+    }
+
+
+def handle_register_participant(args: Dict[str, Any]) -> Any:
+    thread_id, sess, cwd = _resolve_target_thread(args)
+    source, producer_name = _default_identity(args, sess)
+    handle_arg = args.get("handle")
+    handle = _validate_nonempty_str(handle_arg, "handle") if handle_arg is not None else None
+    model_arg = args.get("model")
+    model = _validate_nonempty_str(model_arg, "model") if model_arg is not None else None
+    aliases_arg = args.get("aliases")
+    aliases: Optional[List[str]] = None
+    if aliases_arg is not None:
+        if not isinstance(aliases_arg, list) or not all(isinstance(a, str) and a.strip() for a in aliases_arg):
+            raise DeltaError("'aliases' must be an array of non-empty strings.")
+        aliases = [a.strip() for a in aliases_arg]
+    ext_id = str(args.get("session_id") or (sess.external_id if sess else "") or "")
+    participant = registry_register_participant(
+        thread_id,
+        source=source,
+        producer_name=producer_name,
+        external_id=ext_id,
+        session_key=sess.session_key if sess else None,
+        cwd=cwd,
+        model=model,
+        handle=handle,
+        aliases=aliases,
+    )
+    return {
+        "thread_id": thread_id,
+        "participant": participant,
+        "roster_summary": format_roster_context(thread_id),
+    }
+
+
+def handle_ping_agent(args: Dict[str, Any]) -> Any:
+    target = _validate_nonempty_str(args.get("target"), "target").lstrip("@").strip().lower()
+    message = _validate_nonempty_str(args.get("message"), "message")
+    wake_now = _validate_bool(args.get("wake_now", True), "wake_now")
+    thread_id, sess, cwd = _resolve_target_thread(args)
+    sender_source, sender_producer = _default_identity(args, sess)
+    sender_handle = default_handle_for_source(sender_source)
+
+    participant = get_participant(thread_id, target)
+    canonical_target = str(participant.get("handle") or target) if participant else target
+    hop, _ = extract_ping_meta(message)
+    mention_token = f"@{canonical_target}"
+    body = message if re.search(rf"(?i)(?<![\w.-]){re.escape(mention_token)}\b", message) else f"{mention_token} {message}"
+
+    if canonical_target == "delta" or (participant and participant.get("source") == "delta"):
+        wake_res: Dict[str, Any] = {"status": "skipped", "reason": "wake_now_false"}
+        if wake_now:
+            wake_res = wake_participant(
+                thread_id,
+                canonical_target,
+                sender_label=sender_producer,
+                sender_handle=sender_handle,
+                message_text=body,
+                hop=hop,
+                from_thread=sess.thread_id if sess else thread_id,
+                force=True,
+            )
+        return {"thread_id": thread_id, "target": canonical_target, "wake": wake_res}
+
+    marked_body = f"{body.rstrip()}\n\n{format_ping_marker(hop, sender_handle)}"
+    ext_id = sess.external_id if sess else f"{sender_source}-ping-{int(time.time())}"
+    st = thread_status(thread_id, source=sender_source, external_id=ext_id, cwd=cwd)
+    seq = int(st.get("next_sequence") or 1)
+    msg_id = f"{sender_source}:ping:{int(time.time() * 1000)}"
+    envelope = {
+        "schemaVersion": 1,
+        "sequence": seq,
+        "update": {
+            "sessionUpdate": "agent_message",
+            "messageId": msg_id,
+            "content": [{"type": "text", "text": marked_body}],
+        },
+    }
+    thread_append(
+        thread_id,
+        source=sender_source,
+        external_id=ext_id,
+        producer_name=sender_producer,
+        jsonl_payload=json.dumps(envelope, ensure_ascii=False) + "\n",
+        acknowledge="local",
+        cwd=cwd,
+    )
+    wake_res = {"status": "posted_only", "handle": canonical_target}
+    if wake_now and participant is not None:
+        wake_res = wake_participant(
+            thread_id,
+            canonical_target,
+            sender_label=sender_producer,
+            sender_handle=sender_handle,
+            message_text=body,
+            message_id=msg_id,
+            hop=hop,
+            from_thread=sess.thread_id if sess else thread_id,
+        )
+    elif wake_now and participant is None:
+        wake_res = {
+            "status": "not_registered",
+            "handle": canonical_target,
+            "reason": f"@{canonical_target} is not registered in thread {thread_id}; posted message into thread.",
+        }
+    return {
+        "thread_id": thread_id,
+        "target": canonical_target,
+        "posted_sequence": seq,
+        "wake": wake_res,
+    }
+
+
+def handle_configure_auto_wake(args: Dict[str, Any]) -> Any:
+    thread_id, _, _ = _resolve_target_thread(args)
+    auto_wake = _validate_bool(args["auto_wake"], "auto_wake") if "auto_wake" in args and args["auto_wake"] is not None else None
+    wake_mode = _validate_nonempty_str(args["wake_mode"], "wake_mode") if "wake_mode" in args and args["wake_mode"] is not None else None
+    max_hops = _validate_int(args["max_hops"], "max_hops", minimum=1, maximum=10) if "max_hops" in args and args["max_hops"] is not None else None
+    return update_thread_wake_settings(
+        thread_id,
+        auto_wake=auto_wake,
+        wake_mode=wake_mode,
+        max_hops=max_hops,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1758,6 +1932,69 @@ TOOLS: List[Dict[str, Any]] = [
         },
         "annotations": WRITE_ANNOTATIONS,
     },
+    {
+        "name": "list_thread_participants",
+        "description": "List agents participating in a Delta thread with stable handles, live/previous models, and wake capability.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"thread": {"type": "string"}, **_session_props()},
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "register_participant",
+        "description": "Register or update an agent participant profile (stable handle, current model, aliases) in a Delta thread.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "thread": {"type": "string"},
+                "handle": {"type": "string"},
+                "aliases": {"type": "array", "items": {"type": "string"}},
+                "model": {"type": "string"},
+                "source": {"type": "string"},
+                "producer_name": {"type": "string"},
+                **_session_props(),
+            },
+            "additionalProperties": False,
+        },
+        "annotations": WRITE_ANNOTATIONS,
+    },
+    {
+        "name": "ping_agent",
+        "description": "Mention another registered agent (@antigravity, @codex, @zed, @delta, etc.) in the Delta thread and wake its harness when supported.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "message": {"type": "string"},
+                "thread": {"type": "string"},
+                "wake_now": {"type": "boolean", "default": True},
+                "source": {"type": "string"},
+                "producer_name": {"type": "string"},
+                **_session_props(),
+            },
+            "required": ["target", "message"],
+            "additionalProperties": False,
+        },
+        "annotations": WRITE_ANNOTATIONS,
+    },
+    {
+        "name": "configure_auto_wake",
+        "description": "Configure per-thread @mention auto-wake behavior (auto_wake on/off, read_only vs worktree_edit permission mode, and max_hops loop guard).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "thread": {"type": "string"},
+                "auto_wake": {"type": "boolean"},
+                "wake_mode": {"type": "string", "enum": ["read_only", "worktree_edit"]},
+                "max_hops": {"type": "integer", "minimum": 1, "maximum": 10},
+                **_session_props(),
+            },
+            "additionalProperties": False,
+        },
+        "annotations": WRITE_ANNOTATIONS,
+    },
 ]
 
 TOOL_HANDLERS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
@@ -1786,6 +2023,10 @@ TOOL_HANDLERS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "list_orgs": handle_list_orgs,
     "select_org": handle_select_org,
     "setup_repo": handle_setup_repo,
+    "list_thread_participants": handle_list_thread_participants,
+    "register_participant": handle_register_participant,
+    "ping_agent": handle_ping_agent,
+    "configure_auto_wake": handle_configure_auto_wake,
 }
 
 

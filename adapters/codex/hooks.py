@@ -10,6 +10,7 @@ from delta_bridge.bridge import ensure_bridge_running, stop_bridge
 from delta_bridge.cli import DeltaError, check_contract, resolve_git_root
 from delta_bridge.config import load_global_config, resolve_organization, resolve_sync_mode
 from delta_bridge.outbox import enqueue_turn_start, enqueue_update
+from delta_bridge.participants import register_participant
 from delta_bridge.state import (
     SessionState,
     drain_inbox,
@@ -43,6 +44,16 @@ def _flush_codex_transcript(state: SessionState, global_cfg: Dict[str, Any]) -> 
         title_already_sent=state.title_sent,
     )
     if not updates:
+        if state.thread_id and new_cursor.get("current_model"):
+            register_participant(
+                state.thread_id,
+                source=SOURCE,
+                producer_name=state.producer_name or PRODUCER_NAME,
+                external_id=state.external_id,
+                session_key=state.session_key,
+                cwd=state.cwd,
+                model=str(new_cursor["current_model"]),
+            )
         if new_cursor != cursor:
             save_cursor(state.session_key, new_cursor)
         return
@@ -61,6 +72,16 @@ def _flush_codex_transcript(state: SessionState, global_cfg: Dict[str, Any]) -> 
 
     if title and not state.title_sent:
         update_session(state.session_key, lambda s: setattr(s, "title_sent", True))
+    if state.thread_id and new_cursor.get("current_model"):
+        register_participant(
+            state.thread_id,
+            source=SOURCE,
+            producer_name=state.producer_name or PRODUCER_NAME,
+            external_id=state.external_id,
+            session_key=state.session_key,
+            cwd=state.cwd,
+            model=str(new_cursor["current_model"]),
+        )
     save_cursor(state.session_key, new_cursor)
 
 

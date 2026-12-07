@@ -92,6 +92,7 @@ def translate_codex_delta(
     emitted_ids: List[str] = list(cursor.get("emitted_ids") or [])
     emitted_set = set(emitted_ids)
     call_meta: Dict[str, Dict[str, Any]] = dict(cursor.get("call_meta") or {})
+    current_model: Optional[str] = cursor.get("current_model") if isinstance(cursor.get("current_model"), str) else None
 
     if path.stat().st_size < byte_offset:
         byte_offset = 0
@@ -132,7 +133,12 @@ def translate_codex_delta(
         ptype = str(payload.get("type") or row_type)
         role = str(payload.get("role") or "")
 
-        if ptype == "session_meta":
+        if ptype in ("session_meta", "turn_context"):
+            raw_model = payload.get("model")
+            if not raw_model and isinstance(payload.get("info"), dict):
+                raw_model = payload["info"].get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                current_model = raw_model.strip()
             continue
 
         # User message
@@ -236,5 +242,6 @@ def translate_codex_delta(
         "last_step_index": last_idx,
         "emitted_ids": emitted_ids[-5000:],
         "call_meta": call_meta,
+        "current_model": current_model,
     }
     return updates, new_cursor, discovered_title

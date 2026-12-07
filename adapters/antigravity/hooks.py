@@ -14,6 +14,7 @@ from delta_bridge.bridge import ensure_bridge_running
 from delta_bridge.cli import DeltaError, check_contract, find_delta_bin, resolve_git_root
 from delta_bridge.config import load_global_config, resolve_organization, resolve_sync_mode
 from delta_bridge.outbox import enqueue_turn_start, enqueue_update
+from delta_bridge.participants import register_participant
 from delta_bridge.state import (
     SessionState,
     drain_inbox,
@@ -217,6 +218,17 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     if state.mode != "paused" and (state.sync_mode != "manual" or state.thread_id):
         ensure_bridge_running(key)
+    model_name = payload.get("model") or os.environ.get("ANTIGRAVITY_MODEL")
+    if state.thread_id and isinstance(model_name, str) and model_name.strip():
+        register_participant(
+            state.thread_id,
+            source=SOURCE,
+            producer_name=state.producer_name or PRODUCER_NAME,
+            external_id=state.external_id,
+            session_key=state.session_key,
+            cwd=state.cwd,
+            model=model_name.strip(),
+        )
 
     is_turn_taken_over = (
         state.active_turn_seq is not None

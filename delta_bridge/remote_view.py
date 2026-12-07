@@ -111,6 +111,7 @@ class RemoteView:
         self.removed_comments: Dict[str, Optional[Dict[str, Any]]] = {}
         self.superseded_turns: List[int] = []
         self.worktrees_changed = False
+        self.last_live_items: List[Dict[str, Any]] = []
 
     def reset(self) -> None:
         self.items.clear()
@@ -118,6 +119,7 @@ class RemoteView:
         self.snapshot_done = False
         self.unsettled_items.clear()
         self.unsettled_comments.clear()
+        self.last_live_items.clear()
         self.removed_items.clear()
         self.removed_comments.clear()
 
@@ -229,6 +231,7 @@ class RemoteView:
 
     def flush_to_inbox(self) -> int:
         """Compute unseen/changed/removed rows, append to `inbox.jsonl`, and persist ledger."""
+        self.last_live_items.clear()
         if not self.snapshot_done:
             return 0
         ledger_items: Dict[str, str] = self.ledger.setdefault("items", {})
@@ -342,6 +345,7 @@ class RemoteView:
                     self.session_key,
                     {"type": "remote_item", "model": formatted[0], "user_markdown": formatted[1]},
                 )
+                self.last_live_items.append(item)
                 written += 1
         if live_tools:
             model_line, user_md = compact_tool_burst(live_tools)

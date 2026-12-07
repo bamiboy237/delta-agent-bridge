@@ -39,11 +39,11 @@ class TestMcpServer(unittest.TestCase):
         self.assertFalse(resp["result"]["isError"], resp["result"]["content"][0]["text"])
         return json.loads(resp["result"]["content"][0]["text"])
 
-    def test_tools_list_has_all_25_tools(self) -> None:
+    def test_tools_list_has_all_29_tools(self) -> None:
         resp = handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         assert resp is not None
         names = {t["name"] for t in resp["result"]["tools"]}
-        self.assertEqual(len(TOOLS), 25)
+        self.assertEqual(len(TOOLS), 29)
         for required in (
             "list_threads",
             "search_threads",
@@ -61,6 +61,10 @@ class TestMcpServer(unittest.TestCase):
             "get_unread_updates",
             "post_thread_update",
             "setup_repo",
+            "list_thread_participants",
+            "register_participant",
+            "ping_agent",
+            "configure_auto_wake",
         ):
             self.assertIn(required, names)
 

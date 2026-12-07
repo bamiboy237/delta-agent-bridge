@@ -271,6 +271,18 @@ def translate_zed_messages(
     return updates, len(messages), discovered_title
 
 
+def _extract_zed_model(thread_obj: Dict[str, Any]) -> Optional[str]:
+    model_val = thread_obj.get("model")
+    if isinstance(model_val, str) and model_val.strip():
+        return model_val.strip()
+    if isinstance(model_val, dict):
+        for key in ("model", "name", "id"):
+            val = model_val.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
 class ZedThreadReader:
     """Strictly read-only reader over Zed's SQLite `threads.db`."""
 
@@ -317,6 +329,7 @@ class ZedThreadReader:
                     "summary": summary,
                     "updated_at": updated_at,
                     "repo_path": _extract_repo_path(parsed, folder_paths),
+                    "model": _extract_zed_model(parsed),
                     "thread": parsed,
                 }
             )

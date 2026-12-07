@@ -12,6 +12,7 @@ from delta_bridge.bridge import ensure_bridge_running
 from delta_bridge.cli import resolve_git_root
 from delta_bridge.config import data_dir, load_global_config, resolve_organization, resolve_sync_mode
 from delta_bridge.outbox import enqueue_update
+from delta_bridge.participants import register_participant
 from delta_bridge.state import (
     atomic_write_json,
     get_or_create_session,
@@ -121,6 +122,17 @@ def sync_zed_once(
                 "session_key": key,
             }
             continue
+
+        if session.thread_id:
+            register_participant(
+                session.thread_id,
+                source=SOURCE,
+                producer_name=PRODUCER_NAME,
+                external_id=tid,
+                session_key=key,
+                cwd=repo_path,
+                model=item.get("model"),
+            )
 
         updates, new_count, discovered_title = translate_zed_messages(
             tid,

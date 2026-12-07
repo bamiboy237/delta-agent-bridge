@@ -56,3 +56,9 @@ choose what to do for the current chat:
 2. Reconcile `git status`, active branch, and recent commits before editing.
 3. For hookless MCP panels (Zed, ChatGPT Dots), call `get_unread_updates` to
    pull remote messages and `post_thread_update` to write progress back.
+
+## 4. Participant Registry & Agent Pings
+
+- Call `list_thread_participants` to see every agent in the thread (`@antigravity`, `@codex`, `@zed`, `@delta`, etc.) and any silent model switches (for example `Neon` -> `Hydrogen`).
+- Call `ping_agent` to mention another agent with `@handle` and trigger its headless wake runner in `read_only` mode (or queue in inbox if inbox-only like Zed).
+- Call `configure_auto_wake` to toggle `auto_wake`, switch `wake_mode` (`read_only` vs `worktree_edit`), or adjust `max_hops` (default `5`).
