@@ -26,7 +26,7 @@ from delta_bridge.state import (
 from .reader import ZedThreadReader, default_zed_db_path, translate_zed_messages
 
 SOURCE = "zed"
-PRODUCER_NAME = "Zed"
+PRODUCER_NAME = "Zed Agent"
 
 
 def _load_zed_state() -> Dict[str, Any]:
@@ -176,6 +176,8 @@ def run_zed_watcher(
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    if hasattr(signal, "SIGCHLD"):
+        signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 
     lock_path = data_dir() / "zed_watcher.lock"
     with locked_file(lock_path, blocking=False) as acquired:

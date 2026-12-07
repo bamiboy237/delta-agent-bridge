@@ -25,7 +25,7 @@ from delta_bridge.state import (
 from .translator import translate_codex_delta
 
 SOURCE = "codex"
-PRODUCER_NAME = "Codex"
+PRODUCER_NAME = "Codex CLI"
 _REMOTE_MARKER = "<!-- delta-remote-item -->"
 
 
@@ -119,7 +119,7 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
         except DeltaError:
             return {}
         org_id = resolve_organization(repo_root, global_cfg, cwd=cwd)
-        get_or_create_session(
+        state = get_or_create_session(
             source=SOURCE,
             producer_name=PRODUCER_NAME,
             external_id=session_id,
@@ -129,7 +129,8 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
             org_id=org_id,
             sync_mode=sync_mode,
         )
-        ensure_bridge_running(key)
+        if state.sync_mode != "manual" or state.thread_id:
+            ensure_bridge_running(key)
         return {
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
@@ -170,7 +171,7 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
         stop_bridge(key, wait_seconds=5.0)
         return {}
 
-    if state.mode != "paused":
+    if state.mode != "paused" and (state.sync_mode != "manual" or state.thread_id):
         ensure_bridge_running(key)
 
     taken_over = (

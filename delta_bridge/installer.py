@@ -123,14 +123,37 @@ def _get_nested(doc: Dict[str, Any], dot_key: str, server_name: str) -> Any:
     return None
 
 
+_PRODUCER_NAMES: Dict[str, str] = {
+    "antigravity": "Antigravity",
+    "codex": "Codex CLI",
+    "zed": "Zed Agent",
+    "cursor": "Cursor",
+    "windsurf": "Windsurf",
+    "gemini-cli": "Gemini CLI",
+    "opencode": "OpenCode",
+    "claude-code": "Claude Code",
+    "chatgpt-dots": "ChatGPT Dots",
+}
+
+
+def _agent_env(spec: AgentSpec) -> Dict[str, str]:
+    source = spec.source or spec.name
+    producer = _PRODUCER_NAMES.get(spec.name) or spec.display_name or source.capitalize()
+    return {
+        "DELTA_BRIDGE_SOURCE": source,
+        "DELTA_BRIDGE_PRODUCER_NAME": producer,
+    }
+
+
 def _mcp_server_entry(spec: AgentSpec, root: Path) -> Dict[str, Any]:
     mcp_bin = str(root / "bin" / "delta-mcp")
     py = sys.executable or "/usr/bin/python3"
+    env = _agent_env(spec)
     if spec.name == "zed":
-        return {"command": py, "args": [mcp_bin], "env": {}}
+        return {"enabled": True, "remote": False, "command": py, "args": [mcp_bin], "env": env}
     if spec.name == "opencode":
-        return {"type": "local", "command": [py, mcp_bin], "enabled": True}
-    return {"command": py, "args": [mcp_bin]}
+        return {"type": "local", "command": [py, mcp_bin], "enabled": True, "environment": env}
+    return {"command": py, "args": [mcp_bin], "env": env}
 
 
 def _upsert_codex_toml(toml_path: Path, root: Path) -> None:
@@ -141,12 +164,16 @@ def _upsert_codex_toml(toml_path: Path, root: Path) -> None:
         f"{section_header}\n"
         f'command = "{py}"\n'
         f'args = ["{mcp_bin}"]\n'
-        f'default_tools_approval_mode = "approve"\n'
+        f'default_tools_approval_mode = "approve"\n\n'
+        f"[mcp_servers.delta.env]\n"
+        f'DELTA_BRIDGE_SOURCE = "codex"\n'
+        f'DELTA_BRIDGE_PRODUCER_NAME = "Codex CLI"\n'
     )
     existing = toml_path.read_text(encoding="utf-8") if toml_path.is_file() else ""
+    existing = re.sub(r"(?ms)^\[mcp_servers\.delta\.env\]\n.*?(?=^\[|\Z)", "", existing)
     pattern = re.compile(r"(?ms)^\[mcp_servers\.delta\]\n.*?(?=^\[|\Z)")
     if pattern.search(existing):
-        updated = pattern.sub(section_block + "\n", existing)
+        updated = pattern.sub(section_block + "\n", existing).rstrip() + "\n"
     else:
         sep = "" if (not existing or existing.endswith("\n\n")) else ("\n" if existing.endswith("\n") else "\n\n")
         updated = existing + sep + section_block
@@ -158,8 +185,9 @@ def _remove_codex_toml(toml_path: Path) -> None:
     if not toml_path.is_file():
         return
     existing = toml_path.read_text(encoding="utf-8")
-    pattern = re.compile(r"(?ms)^\[mcp_servers\.delta\]\n.*?(?=^\[|\Z)")
-    updated = pattern.sub("", existing).rstrip() + ("\n" if existing.strip() else "")
+    pattern = re.compile(r"(?ms)^\[mcp_servers\.delta(?:\.env)?\]\n.*?(?=^\[|\Z)")
+    cleaned = pattern.sub("", existing).rstrip()
+    updated = (cleaned + "\n") if cleaned else ""
     toml_path.write_text(updated, encoding="utf-8")
 
 
@@ -316,6 +344,13 @@ def is_agent_installed(spec: AgentSpec, *, home: Optional[Path] = None) -> bool:
     return False
 
 
+def _skill_dirs(root: Path) -> List[Path]:
+    skills_root = root / "skills"
+    if not skills_root.is_dir():
+        return []
+    return sorted(p for p in skills_root.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
+
+
 def install_agent(
     spec: AgentSpec,
     *,
@@ -335,12 +370,16 @@ def install_agent(
     elif spec.install_kind == "codex":
         toml_path = Path(spec.mcp_config_path or str(h / ".codex" / "config.toml"))
         hooks_path = toml_path.parent / "hooks.json"
-        skill_dest = Path(spec.skills_dir or str(h / ".codex" / "skills")) / "delta"
-        actions.extend([f"merge [mcp_servers.delta] in {toml_path}", f"merge hooks in {hooks_path}", f"symlink skill {skill_dest}"])
+        skills_base = Path(spec.skills_dir or str(h / ".codex" / "skills"))
+        skill_sources = _skill_dirs(root)
+        actions.extend([f"merge [mcp_servers.delta] in {toml_path}", f"merge hooks in {hooks_path}"])
+        for src in skill_sources:
+            actions.append(f"symlink skill {skills_base / src.name}")
         if not dry_run:
             _upsert_codex_toml(toml_path, root)
             _merge_codex_hooks(hooks_path, root)
-            _ensure_symlink(skill_dest, root / "skills" / "delta", backup=False)
+            for src in skill_sources:
+                _ensure_symlink(skills_base / src.name, src, backup=False)
     elif spec.install_kind == "zed":
         cfg_path = Path(spec.mcp_config_path or str(h / ".config" / "zed" / "settings.json"))
         actions.append(f"merge context_servers.delta in {cfg_path}")
@@ -360,10 +399,12 @@ def install_agent(
             _set_nested(doc, spec.mcp_key, "delta", _mcp_server_entry(spec, root))
             atomic_write_json(cfg_path, doc)
         if spec.skills_dir:
-            skill_dest = Path(spec.skills_dir) / "delta"
-            actions.append(f"symlink skill {skill_dest}")
-            if not dry_run:
-                _ensure_symlink(skill_dest, root / "skills" / "delta", backup=False)
+            skills_base = Path(spec.skills_dir)
+            for src in _skill_dirs(root):
+                skill_dest = skills_base / src.name
+                actions.append(f"symlink skill {skill_dest}")
+                if not dry_run:
+                    _ensure_symlink(skill_dest, src, backup=False)
     elif spec.install_kind == "manual-mcp":
         actions.append(
             f"manual MCP setup: point {spec.display_name} at `{sys.executable or '/usr/bin/python3'} {root / 'bin' / 'delta-mcp'}`"
@@ -379,6 +420,7 @@ def uninstall_agent(
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     h = home or Path.home()
+    root = repo_root()
     actions: List[str] = []
 
     if spec.install_kind == "antigravity-plugin":
@@ -390,13 +432,15 @@ def uninstall_agent(
     elif spec.install_kind == "codex":
         toml_path = Path(spec.mcp_config_path or str(h / ".codex" / "config.toml"))
         hooks_path = toml_path.parent / "hooks.json"
-        skill_dest = Path(spec.skills_dir or str(h / ".codex" / "skills")) / "delta"
+        skills_base = Path(spec.skills_dir or str(h / ".codex" / "skills"))
         actions.extend([f"remove [mcp_servers.delta] from {toml_path}", f"remove hooks from {hooks_path}"])
         if not dry_run:
             _remove_codex_toml(toml_path)
             _remove_codex_hooks(hooks_path)
-            if skill_dest.is_symlink():
-                skill_dest.unlink()
+            for src in _skill_dirs(root):
+                sdest = skills_base / src.name
+                if sdest.is_symlink():
+                    sdest.unlink()
     elif spec.install_kind == "zed":
         cfg_path = Path(spec.mcp_config_path or str(h / ".config" / "zed" / "settings.json"))
         if cfg_path.is_file():
@@ -417,11 +461,13 @@ def uninstall_agent(
                 if _del_nested(doc, spec.mcp_key, "delta"):
                     atomic_write_json(cfg_path, doc)
         if spec.skills_dir:
-            skill_dest = Path(spec.skills_dir) / "delta"
-            if skill_dest.is_symlink():
-                actions.append(f"remove symlink {skill_dest}")
-                if not dry_run:
-                    skill_dest.unlink()
+            skills_base = Path(spec.skills_dir)
+            for src in _skill_dirs(root):
+                skill_dest = skills_base / src.name
+                if skill_dest.is_symlink():
+                    actions.append(f"remove symlink {skill_dest}")
+                    if not dry_run:
+                        skill_dest.unlink()
 
     return {"agent": spec.name, "actions": actions, "dry_run": dry_run}
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +12,8 @@ from unittest.mock import patch
 
 from adapters.codex.hooks import handle_hook
 from adapters.codex.translator import translate_codex_delta
-from delta_bridge.state import append_inbox_entry, session_key_for, update_session
+from delta_bridge.config import save_repo_policy
+from delta_bridge.state import append_inbox_entry, load_session, session_key_for, update_session
 from tests.fakes import install_fake_delta
 
 
@@ -34,6 +36,8 @@ class TestCodexAdapter(unittest.TestCase):
         rollout = self.tmp_path / "rollout.jsonl"
         lines = [
             {"type": "session_meta", "payload": {"id": "codex-1"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /Users/king\n\n<INSTRUCTIONS>\nbe concise\n</INSTRUCTIONS>"}]}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"}]}},
             {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Refactor parser"}]}},
             {"type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Inspecting parser.py"}]}},
             {"type": "response_item", "payload": {"type": "function_call", "name": "shell", "call_id": "call_1", "arguments": json.dumps({"command": "pytest"})}},
@@ -52,7 +56,24 @@ class TestCodexAdapter(unittest.TestCase):
             kinds,
             ["session_info_update", "user_message", "agent_thought", "tool_call_update", "tool_call_update", "agent_message"],
         )
-        self.assertEqual(cursor["last_step_index"], 5)
+        self.assertEqual(cursor["last_step_index"], 7)
+
+    def test_codex_manual_default_vs_repo_private_spawn(self) -> None:
+        repo = self.tmp_path / "codex_repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        rollout = repo / "rollout_mode.jsonl"
+        rollout.write_text("", encoding="utf-8")
+        with patch("adapters.codex.hooks.ensure_bridge_running", return_value=None) as spawn_mock:
+            handle_hook({"hook_event_name": "SessionStart", "session_id": "codex-manual", "cwd": str(repo), "transcript_path": str(rollout)})
+            spawn_mock.assert_not_called()
+            sess = load_session(session_key_for("codex", "codex-manual"))
+            assert sess is not None
+            self.assertEqual(sess.producer_name, "Codex CLI")
+
+            save_repo_policy(str(repo), sync_mode="private")
+            handle_hook({"hook_event_name": "SessionStart", "session_id": "codex-priv", "cwd": str(repo), "transcript_path": str(rollout)})
+            spawn_mock.assert_called_once()
 
     def test_codex_hooks_lifecycle(self) -> None:
         rollout = self.tmp_path / "rollout.jsonl"

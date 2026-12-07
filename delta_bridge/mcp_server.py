@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -48,6 +49,90 @@ from .state import (
 SERVER_NAME = "delta"
 SERVER_VERSION = __version__
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+
+_CLIENT_INFO_NAME: Optional[str] = None
+
+_SOURCE_TO_PRODUCER: Dict[str, str] = {
+    "antigravity": "Antigravity",
+    "codex": "Codex CLI",
+    "zed": "Zed Agent",
+    "cursor": "Cursor",
+    "windsurf": "Windsurf",
+    "gemini-cli": "Gemini CLI",
+    "opencode": "OpenCode",
+    "claude-code": "Claude Code",
+    "chatgpt-dots": "ChatGPT Dots",
+}
+
+_CLIENT_NAME_MAP: Dict[str, Tuple[str, str]] = {
+    "codex": ("codex", "Codex CLI"),
+    "zed": ("zed", "Zed Agent"),
+    "antigravity": ("antigravity", "Antigravity"),
+    "claude": ("claude-code", "Claude Code"),
+    "cursor": ("cursor", "Cursor"),
+    "windsurf": ("windsurf", "Windsurf"),
+    "gemini": ("gemini-cli", "Gemini CLI"),
+    "opencode": ("opencode", "OpenCode"),
+}
+
+
+def _identity_from_client_name(client_name: str) -> Tuple[str, str]:
+    lowered = client_name.lower()
+    for needle, pair in _CLIENT_NAME_MAP.items():
+        if needle in lowered:
+            return pair
+    cleaned = client_name.strip()
+    slug = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in lowered).strip("-") or "mcp-agent"
+    return slug, cleaned
+
+
+def _known_client_source(args: Dict[str, Any]) -> Optional[str]:
+    explicit_source = str(args.get("source") or "").strip()
+    if explicit_source:
+        return explicit_source
+    env_source = os.environ.get("DELTA_BRIDGE_SOURCE", "").strip()
+    if env_source:
+        return env_source
+    if _CLIENT_INFO_NAME:
+        src, _ = _identity_from_client_name(_CLIENT_INFO_NAME)
+        return src
+    return None
+
+
+def _default_producer_for_source(source: str) -> str:
+    return _SOURCE_TO_PRODUCER.get(source, source.capitalize() if source != "mcp-agent" else "MCP Agent")
+
+
+def _default_identity(args: Dict[str, Any], sess: Optional[SessionState] = None) -> Tuple[str, str]:
+    explicit_source = str(args.get("source") or "").strip()
+    explicit_producer = str(args.get("producer_name") or "").strip()
+    if explicit_source or explicit_producer:
+        src = explicit_source or (sess.source if sess else "") or os.environ.get("DELTA_BRIDGE_SOURCE", "").strip() or "mcp-agent"
+        prod = explicit_producer or _default_producer_for_source(src)
+        return src, prod
+
+    env_source = os.environ.get("DELTA_BRIDGE_SOURCE", "").strip()
+    env_producer = os.environ.get("DELTA_BRIDGE_PRODUCER_NAME", "").strip()
+    if env_source or env_producer:
+        src = env_source or (sess.source if sess else "mcp-agent")
+        prod = env_producer or _default_producer_for_source(src)
+        return src, prod
+
+    if _CLIENT_INFO_NAME:
+        return _identity_from_client_name(_CLIENT_INFO_NAME)
+
+    if sess is not None:
+        return sess.source, (sess.producer_name or _default_producer_for_source(sess.source))
+
+    return "mcp-agent", "MCP Agent"
+
+
+def _sync_session_producer(sess: SessionState, source: str, producer_name: str) -> SessionState:
+    if sess.source == source and producer_name and sess.producer_name != producer_name:
+        updated = update_session(sess.session_key, lambda s: setattr(s, "producer_name", producer_name))
+        if updated is not None:
+            return updated
+    return sess
 
 
 def _validate_int(
@@ -152,7 +237,7 @@ def _resolve_session_from_args(args: Dict[str, Any]) -> Optional[SessionState]:
     cwd = args.get("cwd")
     if cwd is not None and not isinstance(cwd, str):
         raise DeltaError("'cwd' must be a string path.")
-    return find_session_for_mcp(session_id=session_id, cwd=cwd)
+    return find_session_for_mcp(session_id=session_id, source=_known_client_source(args), cwd=cwd)
 
 
 def _require_session(args: Dict[str, Any]) -> SessionState:
@@ -210,14 +295,176 @@ def handle_list_threads(args: Dict[str, Any]) -> Any:
     return data
 
 
+_SEARCH_IGNORE_QUALIFIERS = {
+    "repo",
+    "after",
+    "before",
+    "during",
+    "when",
+    "around",
+    "from",
+    "is",
+    "worktree",
+    "wrote",
+}
+
+
+def _extract_search_terms(query: str) -> List[str]:
+    if not query or not query.strip():
+        return []
+    try:
+        tokens = shlex.split(query)
+    except ValueError:
+        tokens = query.split()
+    terms: List[str] = []
+    for raw in tokens:
+        tok = raw.strip("() \t\r\n")
+        if not tok or tok.upper() in ("AND", "OR", "NOT"):
+            continue
+        if tok.startswith("-"):
+            tok = tok[1:].lstrip("(")
+        if ":" in tok:
+            prefix, rest = tok.split(":", 1)
+            p_low = prefix.lower()
+            if p_low in _SEARCH_IGNORE_QUALIFIERS:
+                continue
+            if p_low in ("body", "title"):
+                tok = rest.strip()
+        tok = tok.strip("\"'()").strip().lower()
+        if tok and len(tok) >= 2:
+            terms.append(tok)
+    return terms
+
+
+def _normalize_match_text(text: str) -> str:
+    cleaned = text.replace("**", "")
+    cleaned = re.sub(r"^[…\.\s]+|[…\.\s]+$", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _bounded_match_snippet(text: str, terms: List[str], max_len: int = 240) -> str:
+    collapsed = re.sub(r"\s+", " ", text).strip()
+    if len(collapsed) <= max_len:
+        return collapsed
+    low = collapsed.lower()
+    pos = -1
+    for term in terms:
+        if term:
+            idx = low.find(term)
+            if idx >= 0:
+                pos = idx
+                break
+    if pos < 0:
+        return collapsed[: max_len - 1] + "…"
+    half = max_len // 2
+    start = max(0, pos - half)
+    end = min(len(collapsed), start + max_len)
+    if end - start < max_len:
+        start = max(0, end - max_len)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(collapsed) else ""
+    return f"{prefix}{collapsed[start:end].strip()}{suffix}"
+
+
+def _match_prose_entries(
+    prose: List[Dict[str, Any]],
+    matches: List[Dict[str, Any]],
+    query: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    terms = _extract_search_terms(query)
+    normalized_entries: List[Tuple[int, str, str, str]] = []
+    for idx, entry in enumerate(prose):
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("text") or "")
+        if not text.strip():
+            continue
+        num = entry.get("number")
+        entry_num = num if isinstance(num, int) else idx + 1
+        role = str(entry.get("role") or "unknown")
+        normalized_entries.append((entry_num, role, text, _normalize_match_text(text)))
+
+    enriched_matches: List[Dict[str, Any]] = []
+    matched_messages: List[Dict[str, Any]] = []
+    seen_nums: set[int] = set()
+
+    for m in matches:
+        if not isinstance(m, dict):
+            continue
+        copy_m = dict(m)
+        field = str(copy_m.get("field") or "")
+        raw_snippet = str(copy_m.get("text") or "")
+        bold_terms = [b.strip().lower() for b in re.findall(r"\*\*(.+?)\*\*", raw_snippet) if b.strip()]
+        norm_snippet = _normalize_match_text(raw_snippet)
+
+        best_entry: Optional[Tuple[int, str, str, str]] = None
+        if len(norm_snippet) >= 6:
+            for item in normalized_entries:
+                if norm_snippet in item[3]:
+                    best_entry = item
+                    break
+
+        if best_entry is None and field in ("body", "user", "assistant", "comment"):
+            probe_terms = bold_terms or terms
+            best_score = 0
+            for item in normalized_entries:
+                score = sum(1 for t in probe_terms if t in item[3])
+                if score > best_score:
+                    best_score = score
+                    best_entry = item
+
+        if best_entry is not None:
+            entry_num, role, raw_text, _ = best_entry
+            copy_m["message_number"] = entry_num
+            copy_m["message_role"] = role
+            if entry_num not in seen_nums and len(matched_messages) < 5:
+                seen_nums.add(entry_num)
+                matched_messages.append(
+                    {
+                        "number": entry_num,
+                        "role": role,
+                        "snippet": _bounded_match_snippet(raw_text, bold_terms or terms),
+                    }
+                )
+        enriched_matches.append(copy_m)
+
+    if not matched_messages and terms:
+        for item in normalized_entries:
+            if any(t in item[3] for t in terms):
+                entry_num, role, raw_text, _ = item
+                matched_messages.append(
+                    {
+                        "number": entry_num,
+                        "role": role,
+                        "snippet": _bounded_match_snippet(raw_text, terms),
+                    }
+                )
+                if len(matched_messages) >= 5:
+                    break
+
+    return enriched_matches, matched_messages
+
+
 def handle_search_threads(args: Dict[str, Any]) -> Any:
     query = args.get("query")
     if query is not None and not isinstance(query, str):
         raise DeltaError("'query' must be a string.")
-    local = _validate_bool(args.get("local", False), "local")
+    has_body = bool(query and re.search(r"(?i)(?:^|\s|\()body:", query))
+    has_wrote = bool(query and re.search(r"(?i)(?:^|\s|\()wrote:", query))
+    user_local = _validate_bool(args.get("local", False), "local")
+    local = user_local or has_body or has_wrote
+    auto_local = (not user_local) and local
     max_limit = 500 if local else 100
-    limit = _validate_int(args.get("limit", 20), "limit", minimum=1, maximum=max_limit)
+    limit_explicit = args.get("limit") is not None
+    default_limit = 5 if (has_body and not limit_explicit) else 20
+    limit = _validate_int(
+        default_limit if not limit_explicit else args["limit"],
+        "limit",
+        minimum=1,
+        maximum=max_limit,
+    )
     subagents = _validate_bool(args.get("subagents", False), "subagents")
+    locate_messages = _validate_bool(args.get("locate_messages", True), "locate_messages")
     similar_to = args.get("similar_to")
     if similar_to is not None:
         similar_to = _validate_nonempty_str(similar_to, "similar_to")
@@ -240,7 +487,65 @@ def handle_search_threads(args: Dict[str, Any]) -> Any:
             cmd.append("--")
             cmd.extend(tokens)
 
-    return run_delta(cmd, cwd=cwd, timeout=30)
+    data = run_delta(cmd, cwd=cwd, timeout=120 if local else 30)
+    if isinstance(data, dict):
+        result = dict(data)
+        hits = result.get("hits")
+        if locate_messages and isinstance(hits, list) and hits:
+            hit_ids = [
+                str(h["id"])
+                for h in hits[:5]
+                if isinstance(h, dict) and isinstance(h.get("id"), str) and h.get("id")
+            ]
+            prose_by_id: Dict[str, List[Dict[str, Any]]] = {}
+            if hit_ids:
+                try:
+                    prose_raw = run_delta(
+                        ["thread", "show", "--format", "prose", *hit_ids],
+                        cwd=cwd,
+                        timeout=30,
+                    )
+                    items = (
+                        prose_raw
+                        if isinstance(prose_raw, list)
+                        else ([prose_raw] if isinstance(prose_raw, dict) else [])
+                    )
+                    for item in items:
+                        if isinstance(item, dict) and isinstance(item.get("id"), str):
+                            prose_list = item.get("prose")
+                            if isinstance(prose_list, list):
+                                prose_by_id[item["id"]] = prose_list
+                except DeltaError:
+                    prose_by_id = {}
+
+            new_hits: List[Any] = []
+            for idx, hit in enumerate(hits):
+                if idx < 5 and isinstance(hit, dict) and str(hit.get("id") or "") in prose_by_id:
+                    hit_copy = dict(hit)
+                    raw_matches = hit_copy.get("matches")
+                    match_list = raw_matches if isinstance(raw_matches, list) else []
+                    enriched_matches, matched_messages = _match_prose_entries(
+                        prose_by_id[str(hit_copy["id"])],
+                        match_list,
+                        query or "",
+                    )
+                    if isinstance(raw_matches, list):
+                        hit_copy["matches"] = enriched_matches
+                    hit_copy["matched_messages"] = matched_messages
+                    new_hits.append(hit_copy)
+                else:
+                    new_hits.append(hit)
+            result["hits"] = new_hits
+        if auto_local:
+            result["auto_local"] = True
+            notes = result.get("notes")
+            note_msg = "Auto-enabled --local (timeout 120s) for body:/wrote: search."
+            if isinstance(notes, list):
+                result["notes"] = [*notes, note_msg]
+            else:
+                result["notes"] = [note_msg]
+        return result
+    return data
 
 
 def handle_get_thread_summary(args: Dict[str, Any]) -> Any:
@@ -391,6 +696,89 @@ def handle_get_thread_messages(args: Dict[str, Any]) -> Any:
     return wrapper
 
 
+def handle_get_thread_prose(args: Dict[str, Any]) -> Any:
+    thread = _validate_nonempty_str(args.get("thread"), "thread")
+    fmt = str(args.get("format") or "prose").strip().lower()
+    if fmt not in ("prose", "comments"):
+        raise DeltaError("'format' must be 'prose' or 'comments'.")
+    first = args.get("first")
+    last = args.get("last")
+    tail = args.get("tail")
+    if tail is not None and (first is not None or last is not None):
+        raise DeltaError("Specify either 'tail' or 'first'/'last', not both.")
+    if first is None and last is not None:
+        raise DeltaError("'last' requires 'first'.")
+
+    first_num = _validate_int(first, "first", minimum=1) if first is not None else None
+    last_num = _validate_int(last, "last", minimum=1) if last is not None else None
+    if first_num is not None and last_num is not None and last_num < first_num:
+        raise DeltaError(f"'last' ({last_num}) must be >= 'first' ({first_num}).")
+    tail_count = _validate_int(tail, "tail", minimum=1, maximum=5000) if tail is not None else None
+    max_chars = _validate_int(args.get("max_chars", 40_000), "max_chars", minimum=0, maximum=HARD_MAX_CHARS)
+    cwd = args.get("cwd")
+
+    raw = run_delta(["thread", "show", "--format", fmt, thread], cwd=cwd, timeout=30)
+    if isinstance(raw, list):
+        item = raw[0] if raw and isinstance(raw[0], dict) else {}
+    elif isinstance(raw, dict):
+        item = raw
+    else:
+        item = {}
+
+    raw_entries = item.get(fmt)
+    if not isinstance(raw_entries, list):
+        fallback = item.get("messages")
+        raw_entries = fallback if isinstance(fallback, list) else []
+
+    indexed: List[Tuple[int, Dict[str, Any]]] = []
+    for idx, entry in enumerate(raw_entries):
+        if not isinstance(entry, dict):
+            continue
+        num = entry.get("number")
+        entry_num = num if isinstance(num, int) else idx + 1
+        indexed.append((entry_num, entry))
+
+    if tail_count is not None:
+        selected = [e for _, e in indexed[-tail_count:]]
+    elif first_num is not None:
+        selected = [
+            e
+            for num, e in indexed
+            if num >= first_num and (last_num is None or num <= last_num)
+        ]
+    else:
+        selected = [e for _, e in indexed]
+
+    effective_limit = min(max_chars, HARD_MAX_CHARS) if max_chars > 0 else HARD_MAX_CHARS
+    bounded: List[Dict[str, Any]] = []
+    used_chars = 0
+    truncated = False
+    for entry in selected:
+        entry_len = len(json.dumps(entry, ensure_ascii=False))
+        if bounded and used_chars + entry_len > effective_limit:
+            truncated = True
+            break
+        if not bounded and entry_len > effective_limit:
+            clipped = dict(entry)
+            txt = str(clipped.get("text") or "")
+            clipped["text"] = txt[: max(0, effective_limit - 128)] + "…"
+            bounded.append(clipped)
+            truncated = True
+            break
+        bounded.append(entry)
+        used_chars += entry_len
+
+    return {
+        "id": item.get("id") or thread,
+        "name": item.get("name"),
+        "format": fmt,
+        "total_entries": len(indexed),
+        "returned_count": len(bounded),
+        "truncated": truncated,
+        "entries": bounded,
+    }
+
+
 def handle_get_thread_tree(args: Dict[str, Any]) -> Any:
     thread = _validate_nonempty_str(args.get("thread"), "thread")
     cursor = _validate_int(args.get("cursor", 0), "cursor", minimum=0)
@@ -479,6 +867,7 @@ def handle_recording_status(args: Dict[str, Any]) -> Any:
         "active": True,
         "session_key": sess.session_key,
         "source": sess.source,
+        "producer_name": sess.producer_name,
         "external_id": sess.external_id,
         "mode": sess.mode,
         "sync_mode": sess.sync_mode,
@@ -501,6 +890,115 @@ def handle_recording_status(args: Dict[str, Any]) -> Any:
     }
 
 
+def _activate_manual_session(
+    sess: SessionState,
+    *,
+    visibility: str = "private",
+) -> SessionState:
+    """Create a Delta thread for an unattached/manual session and flush any existing transcript."""
+    if sess.thread_id:
+        ensure_bridge_running(sess.session_key)
+        return sess
+
+    global_cfg = load_global_config()
+    org_id = sess.org_id or resolve_organization(sess.repo_root, global_cfg, cwd=sess.cwd)
+    if not org_id:
+        raise DeltaError("No Delta organization selected. Run `select_org` first.")
+
+    created = thread_create(
+        source=sess.source,
+        external_id=sess.external_id,
+        organization=org_id,
+        visibility=visibility,
+        cwd=sess.cwd,
+    )
+    tid = str(created.get("thread_id") or created.get("id") or "")
+    if not tid:
+        raise DeltaError(f"Delta did not return a thread_id: {created!r}")
+
+    update_session(
+        sess.session_key,
+        lambda s: (
+            setattr(s, "thread_id", tid),
+            setattr(s, "org_id", org_id),
+            setattr(s, "mode", "recorded"),
+        ),
+    )
+    updated = load_session(sess.session_key) or sess
+
+    # Flush existing local transcript into the outbox if this session already had turns.
+    if updated.transcript_path and os.path.isfile(updated.transcript_path):
+        cursor = load_cursor(updated.session_key)
+        updates: List[Dict[str, Any]] = []
+        new_cursor = cursor
+        title: Optional[str] = None
+        if updated.source == "antigravity":
+            from adapters.antigravity.translator import translate_transcript_delta
+
+            updates, new_cursor, title = translate_transcript_delta(
+                updated.transcript_path,
+                cursor,
+                global_cfg=global_cfg,
+                repo_root=updated.repo_root,
+                title_already_sent=updated.title_sent,
+            )
+        elif updated.source == "codex":
+            from adapters.codex.translator import translate_codex_delta
+
+            updates, new_cursor, title = translate_codex_delta(
+                updated.transcript_path,
+                cursor,
+                global_cfg=global_cfg,
+                repo_root=updated.repo_root,
+                title_already_sent=updated.title_sent,
+            )
+        for upd in updates:
+            enqueue_update(updated.session_key, upd, turn_sequence=None)
+        if title and not updated.title_sent:
+            update_session(updated.session_key, lambda s: setattr(s, "title_sent", True))
+        save_cursor(updated.session_key, new_cursor)
+
+    ensure_bridge_running(updated.session_key)
+    wake_bridge(updated.session_key)
+    return load_session(updated.session_key) or updated
+
+
+def handle_start_recording(args: Dict[str, Any]) -> Any:
+    visibility = str(args.get("visibility") or "private").strip()
+    if visibility not in ("private", "organization"):
+        raise DeltaError("'visibility' must be 'private' or 'organization'.")
+    cwd = args.get("cwd")
+    sess = _resolve_session_from_args(args)
+    if sess is None:
+        ext_id = str(
+            args.get("session_id")
+            or args.get("conversation_id")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or os.environ.get("CODEX_SESSION_ID")
+            or f"mcp-{int(time.time())}"
+        )
+        source, producer_name = _default_identity(args)
+        sess = get_or_create_session(
+            source=source,
+            producer_name=producer_name,
+            external_id=ext_id,
+            cwd=cwd,
+            repo_root=resolve_git_root(cwd),
+            sync_mode="private",
+        )
+    else:
+        source, producer_name = _default_identity(args, sess)
+        sess = _sync_session_producer(sess, source, producer_name)
+    activated = _activate_manual_session(sess, visibility=visibility)
+    return {
+        "session_key": activated.session_key,
+        "thread_id": activated.thread_id,
+        "visibility": visibility,
+        "mode": activated.mode,
+        "pending_outbox_records": pending_count(activated.session_key),
+    }
+
+
 def handle_share_thread(args: Dict[str, Any]) -> Any:
     explicit_thread = args.get("thread")
     sess = _resolve_session_from_args(args)
@@ -510,27 +1008,7 @@ def handle_share_thread(args: Dict[str, Any]) -> Any:
         if sess is None:
             raise DeltaError("No active session found; provide 'thread' or 'session_id'.")
         if not sess.thread_id:
-            if sess.sync_mode == "manual":
-                global_cfg = load_global_config()
-                org_id = sess.org_id or resolve_organization(sess.repo_root, global_cfg, cwd=sess.cwd)
-                if not org_id:
-                    raise DeltaError("No Delta organization selected. Run `select_org` first.")
-                created = thread_create(
-                    source=sess.source,
-                    external_id=sess.external_id,
-                    organization=org_id,
-                    visibility="organization",
-                    cwd=sess.cwd,
-                )
-                tid = str(created.get("thread_id") or created.get("id") or "")
-                update_session(
-                    sess.session_key,
-                    lambda s: (setattr(s, "thread_id", tid), setattr(s, "org_id", org_id)),
-                )
-                ensure_bridge_running(sess.session_key)
-                sess = load_session(sess.session_key) or sess
-            else:
-                raise DeltaError("Session thread is not initialized yet; check `recording_status`.")
+            sess = _activate_manual_session(sess, visibility="organization")
         _wait_for_outbox_drain(sess.session_key)
         thread_ref = str(sess.thread_id)
 
@@ -568,9 +1046,9 @@ def handle_invite_to_thread(args: Dict[str, Any]) -> Any:
     else:
         sess = sess or _require_session(args)
         if not sess.thread_id:
-            raise DeltaError("Current session has no Delta thread yet.")
+            sess = _activate_manual_session(sess, visibility="private")
         _wait_for_outbox_drain(sess.session_key)
-        thread_ref = sess.thread_id
+        thread_ref = str(sess.thread_id)
     return thread_invite(thread_ref, clean_emails, cwd=sess.cwd if sess else args.get("cwd"))
 
 
@@ -587,15 +1065,18 @@ def handle_join_thread(args: Dict[str, Any]) -> Any:
             or os.environ.get("CODEX_SESSION_ID")
             or f"mcp-{int(time.time())}"
         )
-        source = str(args.get("source") or "mcp-agent")
+        source, producer_name = _default_identity(args)
         sess = get_or_create_session(
             source=source,
-            producer_name=source.capitalize(),
+            producer_name=producer_name,
             external_id=fallback_id,
             cwd=cwd,
             repo_root=resolve_git_root(cwd),
             mode="joined",
         )
+    else:
+        source, producer_name = _default_identity(args, sess)
+        sess = _sync_session_producer(sess, source, producer_name)
 
     canonical_id = _resolve_thread_id(thread_input, cwd=cwd or sess.cwd)
     # Verify access before mutating local state.
@@ -787,15 +1268,15 @@ def handle_post_thread_update(args: Dict[str, Any]) -> Any:
     role = str(args.get("role") or "agent").lower()
     if role not in ("agent", "user"):
         raise DeltaError("'role' must be 'agent' or 'user'.")
-    source = str(args.get("source") or "mcp-agent").strip() or "mcp-agent"
-    producer_name = str(args.get("producer_name") or source.capitalize())
+    sess = _resolve_session_from_args(args)
+    source, producer_name = _default_identity(args, sess)
+    if sess is not None:
+        sess = _sync_session_producer(sess, source, producer_name)
     cwd = args.get("cwd")
     thread_arg = args.get("thread")
-
-    sess = _resolve_session_from_args(args)
     if thread_arg:
         thread_ref = _resolve_thread_id(_validate_nonempty_str(thread_arg, "thread"), cwd=cwd)
-        ext_id = sess.external_id if sess else f"mcp-{int(time.time())}"
+        ext_id = sess.external_id if sess else f"{source}-{int(time.time())}"
         st = thread_status(thread_ref, source=source, external_id=ext_id, cwd=cwd)
         seq = int(st.get("next_sequence") or 1)
         update = {
@@ -953,6 +1434,11 @@ TOOLS: List[Dict[str, Any]] = [
                 "local": {"type": "boolean", "default": False},
                 "limit": {"type": "integer", "default": 20, "minimum": 1},
                 "subagents": {"type": "boolean", "default": False},
+                "locate_messages": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Attach matching message_number and snippets to top search hits.",
+                },
                 "similar_to": {"type": "string"},
                 "cwd": {"type": "string"},
             },
@@ -995,6 +1481,28 @@ TOOLS: List[Dict[str, Any]] = [
                 "last": {"type": "integer", "minimum": 1},
                 "tail": {"type": "integer", "minimum": 1, "maximum": 20},
                 "max_chars": {"type": "integer", "default": 60000, "minimum": 0, "maximum": 850000},
+                "cwd": {"type": "string"},
+            },
+            "required": ["thread"],
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "get_thread_prose",
+        "description": (
+            "Read a thread's conversation prose or review comments without tool-call bloat "
+            "(uses --format prose or --format comments). Supports first/last or tail filtering."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "thread": {"type": "string"},
+                "format": {"type": "string", "enum": ["prose", "comments"], "default": "prose"},
+                "first": {"type": "integer", "minimum": 1},
+                "last": {"type": "integer", "minimum": 1},
+                "tail": {"type": "integer", "minimum": 1, "maximum": 5000},
+                "max_chars": {"type": "integer", "default": 40000, "minimum": 0, "maximum": 850000},
                 "cwd": {"type": "string"},
             },
             "required": ["thread"],
@@ -1055,6 +1563,20 @@ TOOLS: List[Dict[str, Any]] = [
         "description": "Inspect the current session's Delta recording/join mode, thread ID, upload status, outbox count, and mounted worktree.",
         "inputSchema": {"type": "object", "properties": _session_props(), "additionalProperties": False},
         "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "start_recording",
+        "description": "Activate Delta thread recording for the current manual/unattached session (private or organization visibility) and flush any local turns so far.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "visibility": {"type": "string", "enum": ["private", "organization"], "default": "private"},
+                "source": {"type": "string"},
+                **_session_props(),
+            },
+            "additionalProperties": False,
+        },
+        "annotations": WRITE_ANNOTATIONS,
     },
     {
         "name": "share_thread",
@@ -1243,10 +1765,12 @@ TOOL_HANDLERS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "search_threads": handle_search_threads,
     "get_thread_summary": handle_get_thread_summary,
     "get_thread_messages": handle_get_thread_messages,
+    "get_thread_prose": handle_get_thread_prose,
     "get_thread_tree": handle_get_thread_tree,
     "ask_threads": handle_ask_threads,
     "sync_threads": handle_sync_threads,
     "recording_status": handle_recording_status,
+    "start_recording": handle_start_recording,
     "share_thread": handle_share_thread,
     "unshare_thread": handle_unshare_thread,
     "invite_to_thread": handle_invite_to_thread,
@@ -1263,6 +1787,81 @@ TOOL_HANDLERS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "select_org": handle_select_org,
     "setup_repo": handle_setup_repo,
 }
+
+
+PROMPTS: List[Dict[str, Any]] = [
+    {
+        "name": "delta",
+        "description": "Open the Delta action menu: join an existing thread, share this session, message another thread, or inspect status.",
+        "arguments": [],
+    },
+    {
+        "name": "delta-join",
+        "description": "Join an existing Delta thread by URL, thread ID, or search query and pick up work there.",
+        "arguments": [
+            {
+                "name": "thread",
+                "description": "Delta share URL, thread ID, or search keywords (optional).",
+                "required": False,
+            }
+        ],
+    },
+    {
+        "name": "delta-share",
+        "description": "Start recording/sharing the current session to Delta and return its link.",
+        "arguments": [
+            {
+                "name": "emails",
+                "description": "Optional comma-separated emails to invite instead of sharing org-wide.",
+                "required": False,
+            }
+        ],
+    },
+]
+
+
+def _render_prompt(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    if name == "delta":
+        text = (
+            "Check `recording_status` for the current session (passing `session_id` if known or `cwd`), "
+            "list recent threads with `list_threads(limit=10)`, and ask the user whether they want to:\n"
+            "1. Join an existing thread (`/delta-join`)\n"
+            "2. Start recording / share this session (`/delta-share`)\n"
+            "3. Post or send a message to another thread (`post_thread_update` / `send_to_thread`)\n"
+            "4. Configure repo policy (`setup_repo`: manual, private, or team)\n"
+            "Wait for their choice unless they already specified an action."
+        )
+        return {"description": PROMPTS[0]["description"], "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+    if name == "delta-join":
+        target = str(arguments.get("thread") or "").strip()
+        if target:
+            text = (
+                f"Join Delta thread `{target}`:\n"
+                "1. If it is not a URL or thread ID, locate the thread with `search_threads` or `list_threads`.\n"
+                "2. Call `join_thread` with `thread`, `session_id` (if known), and `cwd`.\n"
+                "3. Call `get_thread_summary` and `get_thread_messages(tail=10)`.\n"
+                "4. Verify git status inside `mounted_directory` if mounted, and summarize where the thread left off."
+            )
+        else:
+            text = (
+                "Call `list_threads(limit=10)` and show the user the most recent threads so they can pick one to join "
+                "with `join_thread`."
+            )
+        return {"description": PROMPTS[1]["description"], "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+    if name == "delta-share":
+        emails_raw = str(arguments.get("emails") or "").strip()
+        if emails_raw:
+            text = (
+                f"Invite `{emails_raw}` to the current session's Delta thread using `invite_to_thread` "
+                "(which activates recording privately if not started yet), then return the thread ID / URL."
+            )
+        else:
+            text = (
+                "Share the current session to Delta using `share_thread` (passing `session_id` if known or `cwd`) "
+                "and return the resulting share URL."
+            )
+        return {"description": PROMPTS[2]["description"], "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+    raise DeltaError(f"Unknown prompt: {name!r}")
 
 
 def _send_message(payload: Dict[str, Any]) -> None:
@@ -1299,6 +1898,12 @@ def handle_rpc_request(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: expected object."}}
 
     if method == "initialize":
+        global _CLIENT_INFO_NAME
+        client_info = params.get("clientInfo")
+        if isinstance(client_info, dict) and isinstance(client_info.get("name"), str) and client_info["name"].strip():
+            _CLIENT_INFO_NAME = client_info["name"].strip()
+        else:
+            _CLIENT_INFO_NAME = None
         client_proto = params.get("protocolVersion")
         protocol_version = (
             client_proto if isinstance(client_proto, str) and client_proto else DEFAULT_PROTOCOL_VERSION
@@ -1308,7 +1913,7 @@ def handle_rpc_request(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "id": req_id,
             "result": {
                 "protocolVersion": protocol_version,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "prompts": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             },
         }
@@ -1318,6 +1923,23 @@ def handle_rpc_request(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": PROMPTS}}
+
+    if method == "prompts/get":
+        prompt_name = params.get("name")
+        prompt_args = params.get("arguments")
+        if prompt_args is None:
+            prompt_args = {}
+        elif not isinstance(prompt_args, dict):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid prompt arguments: expected object."}}
+        if not isinstance(prompt_name, str):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Missing prompt name."}}
+        try:
+            return {"jsonrpc": "2.0", "id": req_id, "result": _render_prompt(prompt_name, prompt_args)}
+        except DeltaError as exc:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}
 
     if method == "tools/call":
         tool_name = params.get("name")

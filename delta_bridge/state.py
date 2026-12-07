@@ -90,13 +90,29 @@ def is_pid_alive(pid: Optional[int]) -> bool:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
+    # Check for defunct zombie state so reaped/exited children don't fool callers.
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        stat_text = proc.stdout.strip()
+        if not stat_text or stat_text.startswith("Z"):
+            return False
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return True
 
 
 @dataclass
@@ -188,6 +204,10 @@ def get_or_create_session(
         raw = read_json(sdir / "session.json", None)
         if isinstance(raw, dict):
             state = SessionState.from_dict(raw)
+            if producer_name and state.producer_name != producer_name:
+                state.producer_name = producer_name
+            if sync_mode and state.sync_mode != sync_mode:
+                state.sync_mode = sync_mode
             if cwd:
                 state.cwd = cwd
             if repo_root and not state.repo_root:
@@ -237,14 +257,17 @@ def find_session_for_mcp(
     cwd: Optional[str] = None,
 ) -> Optional[SessionState]:
     """Resolve the active session for MCP tools when env vars aren't per-conversation."""
+    all_sessions = list_sessions()
     if session_id:
         if source:
             exact = load_session(session_key_for(source, session_id))
             if exact:
                 return exact
-        for sess in list_sessions():
+        for sess in all_sessions:
             if sess.external_id == session_id or sess.session_key == session_id:
                 return sess
+
+    sessions = [s for s in all_sessions if s.source == source] if source else all_sessions
 
     env_id = (
         os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
@@ -252,11 +275,10 @@ def find_session_for_mcp(
         or os.environ.get("DELTA_SESSION_ID")
     )
     if env_id:
-        for sess in list_sessions():
+        for sess in sessions:
             if sess.external_id == env_id:
                 return sess
 
-    sessions = list_sessions()
     if cwd:
         real_cwd = os.path.realpath(os.path.expanduser(cwd))
         for sess in sessions:

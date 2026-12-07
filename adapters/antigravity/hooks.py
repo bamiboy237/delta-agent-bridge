@@ -176,7 +176,9 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
                 key,
                 lambda s: setattr(s, "thread_id", str(child_info["child_reference"])),
             )
-        ensure_bridge_running(key)
+            state = load_session(key) or state
+        if state.sync_mode != "manual" or state.thread_id:
+            ensure_bridge_running(key)
         return {
             "injectSteps": [
                 {
@@ -213,7 +215,7 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
     if state.mode == "disabled":
         return {}
 
-    if state.mode != "paused":
+    if state.mode != "paused" and (state.sync_mode != "manual" or state.thread_id):
         ensure_bridge_running(key)
 
     is_turn_taken_over = (

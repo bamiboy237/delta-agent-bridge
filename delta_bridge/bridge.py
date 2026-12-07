@@ -570,18 +570,21 @@ def ensure_bridge_running(session_key: str) -> Optional[int]:
 
     repo_root = Path(__file__).resolve().parent.parent
     bridge_bin = repo_root / "bin" / "delta-bridge"
+    sdir = session_dir_for(session_key)
     env = dict(os.environ)
-    env.setdefault("DELTA_BRIDGE_DATA", str(session_dir_for(session_key).parent.parent))
+    env.setdefault("DELTA_BRIDGE_DATA", str(sdir.parent.parent))
 
-    proc = subprocess.Popen(
-        [sys.executable, str(bridge_bin), "--session-key", session_key],
-        cwd=str(repo_root),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    log_path = sdir / "bridge.log"
+    with log_path.open("a", encoding="utf-8") as log_handle:
+        proc = subprocess.Popen(
+            [sys.executable, str(bridge_bin), "--session-key", session_key],
+            cwd=str(repo_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=log_handle,
+            start_new_session=True,
+        )
     update_session(session_key, lambda s: setattr(s, "bridge_pid", proc.pid))
     return proc.pid
 

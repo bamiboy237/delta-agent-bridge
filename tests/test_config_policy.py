@@ -35,6 +35,7 @@ class TestConfigPolicy(unittest.TestCase):
         cfg = load_global_config()
         self.assertEqual(cfg["inbound_budget_chars"], 60_000)
         self.assertEqual(cfg["record_detail"], "compact")
+        self.assertEqual(cfg["default_sync_mode"], "manual")
         save_global_config({"inbound_budget_chars": 45_000})
         self.assertEqual(load_global_config()["inbound_budget_chars"], 45_000)
 

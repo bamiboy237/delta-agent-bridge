@@ -2,7 +2,11 @@
   "mcpServers": {
     "delta": {
       "command": "/usr/bin/python3",
-      "args": ["./bin/delta-mcp"]
+      "args": ["./bin/delta-mcp"],
+      "env": {
+        "DELTA_BRIDGE_SOURCE": "mcp-agent",
+        "DELTA_BRIDGE_PRODUCER_NAME": "MCP Agent"
+      }
     }
   }
 }

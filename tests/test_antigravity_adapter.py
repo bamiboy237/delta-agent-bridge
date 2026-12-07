@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 from adapters.antigravity.hooks import handle_hook
 from adapters.antigravity.translator import extract_user_prompt, translate_transcript_delta
+from delta_bridge.config import save_repo_policy
 from delta_bridge.outbox import list_pending_files
 from delta_bridge.state import append_inbox_entry, load_session, session_key_for, update_session
 from tests.fakes import install_fake_delta
@@ -68,18 +70,29 @@ class TestAntigravityAdapter(unittest.TestCase):
         self.assertEqual(cursor["last_step_index"], 3)
 
     def test_hooks_cache_safe_and_supersession_and_subagent(self) -> None:
-        transcript = self.tmp_path / "transcript.jsonl"
+        repo = self.tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        transcript = repo / "transcript.jsonl"
         transcript.write_text("", encoding="utf-8")
         conv_id = "conv-ag-1"
         common = {
             "conversationId": conv_id,
-            "cwd": str(self.tmp_path),
+            "cwd": str(repo),
             "transcriptPath": str(transcript),
         }
 
-        with patch("adapters.antigravity.hooks.ensure_bridge_running", return_value=None):
+        with patch("adapters.antigravity.hooks.ensure_bridge_running", return_value=None) as spawn_mock:
+            # Default global sync_mode is manual -> SessionStart does not auto-spawn bridge
+            manual_out = handle_hook({**common, "hookEventName": "SessionStart"})
+            self.assertIn("session_id: conv-ag-1", manual_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+            spawn_mock.assert_not_called()
+
+            # Configure repo policy to private -> SessionStart spawns bridge and records turns
+            save_repo_policy(str(repo), sync_mode="private")
             start_out = handle_hook({**common, "hookEventName": "SessionStart"})
             self.assertIn("session_id: conv-ag-1", start_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+            spawn_mock.assert_called()
 
             # Empty inbox -> PreInvocation returns {} (cache-safe)
             pre_empty = handle_hook({**common, "hookEventName": "PreInvocation"})

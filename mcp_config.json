@@ -2,7 +2,11 @@
   "mcpServers": {
     "delta": {
       "command": "/usr/bin/python3",
-      "args": ["${PLUGIN_ROOT}/bin/delta-mcp"]
+      "args": ["${PLUGIN_ROOT}/bin/delta-mcp"],
+      "env": {
+        "DELTA_BRIDGE_SOURCE": "antigravity",
+        "DELTA_BRIDGE_PRODUCER_NAME": "Antigravity"
+      }
     }
   }
 }

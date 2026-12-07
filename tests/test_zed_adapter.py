@@ -11,9 +11,10 @@ import unittest
 from pathlib import Path
 
 from adapters.zed.reader import ZedThreadReader, find_zstd_bin, translate_zed_messages
-from adapters.zed.watcher import sync_zed_once
+from adapters.zed.watcher import PRODUCER_NAME, sync_zed_once
+from delta_bridge.config import save_global_config
 from delta_bridge.outbox import list_pending_files
-from delta_bridge.state import session_key_for
+from delta_bridge.state import load_session, session_key_for
 
 
 class TestZedAdapter(unittest.TestCase):
@@ -82,6 +83,7 @@ class TestZedAdapter(unittest.TestCase):
         con.close()
 
     def test_first_run_baselines_and_subsequent_update_syncs(self) -> None:
+        save_global_config({"default_sync_mode": "private"})
         db_path = self.tmp_path / "threads.db"
         self._create_zed_db(db_path, use_zstd=False)
 
@@ -108,11 +110,24 @@ class TestZedAdapter(unittest.TestCase):
         self.assertEqual(inc_res["synced_threads"], 1)
         self.assertEqual(inc_res["enqueued_records"], 2)  # title + new user message
 
+        sess = load_session(session_key_for("zed", "zed-t1"))
+        assert sess is not None
+        self.assertEqual(sess.producer_name, PRODUCER_NAME)
+        self.assertEqual(sess.producer_name, "Zed Agent")
+
         # Repeat with unchanged watermark does nothing
         noop_res = sync_zed_once(db_path=str(db_path), spawn_bridge=False)
         self.assertEqual(noop_res["synced_threads"], 0)
 
+    def test_manual_default_skips_auto_recording(self) -> None:
+        db_path = self.tmp_path / "threads_manual.db"
+        self._create_zed_db(db_path, use_zstd=False)
+        res = sync_zed_once(db_path=str(db_path), spawn_bridge=False, backfill=True)
+        self.assertEqual(res["synced_threads"], 0)
+        self.assertEqual(res["enqueued_records"], 0)
+
     def test_backfill_exports_existing_threads(self) -> None:
+        save_global_config({"default_sync_mode": "private"})
         db_path = self.tmp_path / "threads_backfill.db"
         self._create_zed_db(db_path, use_zstd=False)
 

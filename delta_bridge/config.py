@@ -52,7 +52,7 @@ def default_global_config() -> Dict[str, Any]:
     return {
         "auto_record": True,
         "default_organization": None,
-        "default_sync_mode": "private",
+        "default_sync_mode": "manual",
         "record_detail": DEFAULT_RECORD_DETAIL,
         "include_thinking": True,
         "max_thinking_chars": DEFAULT_MAX_THINKING_CHARS,
@@ -76,7 +76,7 @@ def load_global_config() -> Dict[str, Any]:
             if val is not None or key in cfg:
                 cfg[key] = val
     if cfg.get("default_sync_mode") not in VALID_SYNC_MODES:
-        cfg["default_sync_mode"] = "private"
+        cfg["default_sync_mode"] = "manual"
     if cfg.get("record_detail") not in VALID_RECORD_DETAILS:
         cfg["record_detail"] = DEFAULT_RECORD_DETAIL
     return cfg
@@ -149,8 +149,8 @@ def save_repo_policy(
 
 def resolve_sync_mode(repo_root: Optional[str], global_cfg: Dict[str, Any]) -> str:
     repo_policy = load_repo_policy(repo_root)
-    mode = repo_policy.get("sync_mode") or global_cfg.get("default_sync_mode") or "private"
-    return mode if mode in VALID_SYNC_MODES else "private"
+    mode = repo_policy.get("sync_mode") or global_cfg.get("default_sync_mode") or "manual"
+    return mode if mode in VALID_SYNC_MODES else "manual"
 
 
 def resolve_organization(

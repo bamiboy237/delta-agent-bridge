@@ -49,6 +49,11 @@ class TestRegistryInstaller(unittest.TestCase):
         self.assertEqual(parsed["theme"], "One Dark")
         self.assertIn("other", parsed["context_servers"])
         self.assertIn("delta", parsed["context_servers"])
+        self.assertTrue(parsed["context_servers"]["delta"]["enabled"])
+        self.assertEqual(
+            parsed["context_servers"]["delta"]["env"],
+            {"DELTA_BRIDGE_SOURCE": "zed", "DELTA_BRIDGE_PRODUCER_NAME": "Zed Agent"},
+        )
 
         uninstall_agent(spec, home=self.home)
         parsed_after = json.loads(settings.read_text(encoding="utf-8"))
@@ -65,16 +70,26 @@ class TestRegistryInstaller(unittest.TestCase):
 
         spec = next(a for a in all_agents(home=self.home) if a.name == "codex")
         install_agent(spec, home=self.home)
+        install_agent(spec, home=self.home)  # idempotent
         self.assertTrue(is_agent_installed(spec, home=self.home))
-        self.assertIn("[mcp_servers.other]", toml_path.read_text(encoding="utf-8"))
-        self.assertIn("[mcp_servers.delta]", toml_path.read_text(encoding="utf-8"))
-        self.assertIn('default_tools_approval_mode = "approve"', toml_path.read_text(encoding="utf-8"))
+        toml_text = toml_path.read_text(encoding="utf-8")
+        self.assertIn("[mcp_servers.other]", toml_text)
+        self.assertEqual(toml_text.count("[mcp_servers.delta]"), 1)
+        self.assertEqual(toml_text.count("[mcp_servers.delta.env]"), 1)
+        self.assertIn('DELTA_BRIDGE_PRODUCER_NAME = "Codex CLI"', toml_text)
+        self.assertIn('default_tools_approval_mode = "approve"', toml_text)
         self.assertIn("echo hi", hooks_path.read_text(encoding="utf-8"))
         self.assertIn("delta-hook --adapter codex", hooks_path.read_text(encoding="utf-8"))
+        for skill_name in ("delta", "delta-join", "delta-share"):
+            self.assertTrue((codex_dir / "skills" / skill_name).is_symlink())
 
         uninstall_agent(spec, home=self.home)
-        self.assertIn("[mcp_servers.other]", toml_path.read_text(encoding="utf-8"))
-        self.assertNotIn("[mcp_servers.delta]", toml_path.read_text(encoding="utf-8"))
+        toml_after = toml_path.read_text(encoding="utf-8")
+        self.assertIn("[mcp_servers.other]", toml_after)
+        self.assertNotIn("[mcp_servers.delta]", toml_after)
+        self.assertNotIn("[mcp_servers.delta.env]", toml_after)
+        for skill_name in ("delta", "delta-join", "delta-share"):
+            self.assertFalse((codex_dir / "skills" / skill_name).exists())
         self.assertIn("echo hi", hooks_path.read_text(encoding="utf-8"))
         self.assertNotIn("delta-hook --adapter codex", hooks_path.read_text(encoding="utf-8"))
 
@@ -97,6 +112,18 @@ class TestRegistryInstaller(unittest.TestCase):
         doc = json.loads(custom_cfg.read_text(encoding="utf-8"))
         self.assertIn("existing", doc["servers"])
         self.assertIn("delta", doc["servers"])
+
+    def test_opencode_entry_passes_environment_producer(self) -> None:
+        oc_path = self.home / ".config" / "opencode" / "opencode.json"
+        oc_path.parent.mkdir(parents=True)
+        oc_path.write_text("{}", encoding="utf-8")
+        spec = next(a for a in all_agents(home=self.home) if a.name == "opencode")
+        install_agent(spec, home=self.home)
+        parsed = json.loads(oc_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            parsed["mcp"]["delta"]["environment"],
+            {"DELTA_BRIDGE_SOURCE": "opencode", "DELTA_BRIDGE_PRODUCER_NAME": "OpenCode"},
+        )
 
     def test_antigravity_backup_goes_to_data_dir_not_plugins_dir(self) -> None:
         plugins_dir = self.home / ".gemini" / "config" / "plugins"

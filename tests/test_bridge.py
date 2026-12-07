@@ -9,15 +9,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from delta_bridge.bridge import BridgeCoordinator
-from delta_bridge.config import load_global_config
+from delta_bridge.bridge import BridgeCoordinator, ensure_bridge_running
+from delta_bridge.config import load_global_config, save_global_config
 from delta_bridge.outbox import enqueue_update, list_pending_files
 from delta_bridge.state import (
     acquire_shared_mount,
     drain_inbox,
     get_or_create_session,
+    is_pid_alive,
     load_session,
     release_shared_mount,
+    session_dir_for,
 )
 from tests.fakes import install_fake_delta
 
@@ -79,6 +81,7 @@ class TestBridge(unittest.TestCase):
             {"sessionUpdate": "user_message", "messageId": "m1", "content": [{"type": "text", "text": "Hello"}]},
         )
 
+        save_global_config({"default_sync_mode": "private"})
         coord = BridgeCoordinator(sess.session_key)
         cfg = load_global_config()
         booted = coord._bootstrap_session(load_session(sess.session_key), cfg)  # type: ignore[arg-type]
@@ -123,6 +126,31 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(second["worktree_ref"], "wt_1")
         self.assertFalse(release_shared_mount(str(repo), "s1"))
         self.assertTrue(release_shared_mount(str(repo), "s2"))
+
+    def test_is_pid_alive_treats_zombie_as_dead_and_bridge_writes_log(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        fake_zombie = MagicMock(returncode=0, stdout="Z\n")
+        fake_alive = MagicMock(returncode=0, stdout="S\n")
+        with patch("delta_bridge.state.os.kill", return_value=None):
+            with patch("subprocess.run", return_value=fake_zombie):
+                self.assertFalse(is_pid_alive(os.getpid()))
+            with patch("subprocess.run", return_value=fake_alive):
+                self.assertTrue(is_pid_alive(os.getpid()))
+
+        sess = get_or_create_session(
+            source="zed",
+            producer_name="Zed Agent",
+            external_id="zed-log-1",
+            cwd=str(self.tmp_path),
+            sync_mode="private",
+        )
+        fake_proc = MagicMock(pid=999999)
+        with patch("delta_bridge.bridge.subprocess.Popen", return_value=fake_proc) as popen_mock:
+            pid = ensure_bridge_running(sess.session_key)
+        self.assertEqual(pid, 999999)
+        popen_mock.assert_called_once()
+        self.assertTrue((session_dir_for(sess.session_key) / "bridge.log").is_file())
 
 
 if __name__ == "__main__":

@@ -19,6 +19,25 @@ from adapters.base import (
 _DELTA_ECHO_MARKER = "<!-- delta-remote-item -->"
 
 
+def _is_codex_framing_message(text: str) -> bool:
+    """Detect Codex-injected AGENTS.md instructions and environment preambles."""
+    stripped = text.lstrip()
+    if stripped.startswith("# AGENTS.md instructions for "):
+        return True
+    for tag in (
+        "<environment_context>",
+        "<permissions instructions>",
+        "<collaboration_mode>",
+        "<turn_aborted>",
+        "<INSTRUCTIONS>",
+    ):
+        if stripped.startswith(tag):
+            return True
+    if "<INSTRUCTIONS>" in stripped and "</INSTRUCTIONS>" in stripped:
+        return True
+    return False
+
+
 def _extract_content_text(content: Any) -> str:
     if isinstance(content, str):
         return content.strip()
@@ -119,7 +138,7 @@ def translate_codex_delta(
         # User message
         if (ptype == "message" and role == "user") or ptype == "user_message" or (row_type == "user"):
             text = _extract_content_text(payload.get("content") or payload.get("message"))
-            if not text or _DELTA_ECHO_MARKER in text:
+            if not text or _DELTA_ECHO_MARKER in text or _is_codex_framing_message(text):
                 continue
             mid = f"codex:{last_idx}:user"
             if mid not in emitted_set:

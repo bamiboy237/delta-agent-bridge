@@ -177,16 +177,39 @@ if clean_args[:2] == ["thread", "list"]:
     sys.exit(0)
 
 if clean_args[:2] == ["thread", "show"]:
-    target = clean_args[-1]
-    tid = target.rsplit("/", 1)[-1] if "/" in target else target
-    if "--format" in clean_args and clean_args[clean_args.index("--format") + 1] == "summarize":
-        out({"id": tid, "name": "Fake Thread", "messages": [{"index": 1}, {"index": 2}], "transcript": "Hello world"})
+    fmt = clean_args[clean_args.index("--format") + 1] if "--format" in clean_args else "full"
+    targets = []
+    i = 2
+    while i < len(clean_args):
+        tok = clean_args[i]
+        if tok in ("--format", "--messages"):
+            i += 2
+            continue
+        if tok.startswith("--"):
+            i += 1
+            continue
+        tid = tok.rsplit("/", 1)[-1] if "/" in tok else tok
+        targets.append(tid)
+        i += 1
+    if not targets:
+        targets = ["thread_1"]
+    if fmt == "summarize":
+        out({"id": targets[0], "name": "Fake Thread", "messages": [{"index": 1}, {"index": 2}], "transcript": "Hello world"})
+    elif fmt == "prose":
+        prose_map = st.get("prose_by_id", {})
+        default_prose = [{"number": 1, "role": "user", "text": "hi"}, {"number": 2, "role": "assistant", "text": "bye"}]
+        out([{"id": tid, "name": "Fake Thread", "prose": prose_map.get(tid, default_prose)} for tid in targets])
+    elif fmt == "comments":
+        comments_map = st.get("comments_by_id", {})
+        out({"id": targets[0], "name": "Fake Thread", "comments": comments_map.get(targets[0], [])})
     else:
-        out({"id": tid, "messages": [{"index": 1, "text": "hi"}, {"index": 2, "text": "bye"}]})
+        out({"id": targets[0], "messages": [{"index": 1, "text": "hi"}, {"index": 2, "text": "bye"}]})
     sys.exit(0)
 
 if clean_args[:2] == ["thread", "search"]:
-    out({"hits": []})
+    hits = st.get("search_hits", [])
+    q_parts = clean_args[clean_args.index("--") + 1 :] if "--" in clean_args else []
+    out({"query": " ".join(q_parts), "returned": len(hits), "hits": hits})
     sys.exit(0)
 
 if clean_args[:2] == ["thread", "tree"]:
