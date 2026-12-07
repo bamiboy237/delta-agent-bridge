@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .cli import DeltaError, extract_next_sequence, thread_append, thread_send, thread_status
+from .cli import DeltaError, append_direct_message, thread_send
 from .participants import (
     DEFAULT_MAX_HOPS,
     claim_wake_dispatch,
@@ -305,28 +305,18 @@ def wake_participant(
     ext_id = str(participant.get("external_id") or f"{source}-wake")
     valid_cwd = cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None
 
-    st = thread_status(thread_id, source=source, external_id=ext_id, cwd=valid_cwd)
-    seq = extract_next_sequence(st)
-    envelope = {
-        "schemaVersion": 1,
-        "sequence": seq,
-        "update": {
-            "sessionUpdate": "agent_message",
-            "messageId": f"{source}:wake:{int(time.time() * 1000)}",
-            "content": [{"type": "text", "text": marked_reply}],
-        },
-    }
-    thread_append(
+    res = append_direct_message(
         thread_id,
         source=source,
         external_id=ext_id,
         producer_name=producer_name,
-        jsonl_payload=json.dumps(envelope, ensure_ascii=False) + "\n",
-        acknowledge="local",
+        text=marked_reply,
+        role="agent",
+        message_id=f"{source}:wake:{int(time.time() * 1000)}",
         cwd=valid_cwd,
     )
     if isinstance(session_key, str) and session_key:
-        next_val = seq + 1
+        next_val = int(res["next_sequence"])
         update_session(session_key, lambda s: setattr(s, "next_sequence", max(int(s.next_sequence), next_val)))
     return {
         "status": "replied",

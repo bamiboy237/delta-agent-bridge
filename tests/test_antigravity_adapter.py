@@ -148,17 +148,35 @@ class TestAntigravityAdapter(unittest.TestCase):
             self.assertIsNotNone(child)
             self.assertEqual(child["role"], "Tester")  # type: ignore[index]
 
-            # Mark active turn superseded -> PreToolUse denies & PreInvocation terminates
+            # Mark active turn superseded -> soft handoff clears stale turn instead of denying/terminating
             sess = load_session(key)
             self.assertIsNotNone(sess)
             assert sess is not None and sess.active_turn_seq is not None
-            update_session(key, lambda s: s.superseded_turns.append(s.active_turn_seq))  # type: ignore[arg-type]
+            stale_seq = sess.active_turn_seq
+            update_session(key, lambda s: s.superseded_turns.append(stale_seq))
 
             pre_tool = handle_hook({**common, "hookEventName": "PreToolUse", "toolCall": {"id": "tc2", "name": "run_command", "args": {}}})
-            self.assertEqual(pre_tool["decision"], "deny")
+            self.assertNotEqual(pre_tool.get("decision"), "deny")
+
+            reloaded = load_session(key)
+            assert reloaded is not None
+            self.assertIsNone(reloaded.active_turn_seq)
+            self.assertNotIn(stale_seq, reloaded.superseded_turns)
 
             pre_inv = handle_hook({**common, "hookEventName": "PreInvocation"})
-            self.assertEqual(pre_inv["terminationBehavior"], "terminate")
+            self.assertNotIn("terminationBehavior", pre_inv)
+
+            # Subsequent planner output opens a fresh turn automatically
+            transcript.write_text(
+                transcript.read_text(encoding="utf-8")
+                + json.dumps({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Continuing smoothly"})
+                + "\n",
+                encoding="utf-8",
+            )
+            handle_hook({**common, "hookEventName": "PostInvocation"})
+            resumed = load_session(key)
+            assert resumed is not None and resumed.active_turn_seq is not None
+            self.assertGreater(resumed.active_turn_seq, stale_seq)
 
             # Stop on clean session
             self.assertGreater(len(list_pending_files(key)), 0)

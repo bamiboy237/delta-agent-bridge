@@ -69,6 +69,8 @@ def _flush_codex_transcript(state: SessionState, global_cfg: Dict[str, Any]) -> 
             enqueue_update(state.session_key, upd, turn_sequence=None)
             update_session(state.session_key, lambda s: setattr(s, "title_sent", True))
         else:
+            if current_turn is None:
+                current_turn = enqueue_turn_start(state.session_key)
             enqueue_update(state.session_key, upd, turn_sequence=current_turn)
 
     if title and not state.title_sent:
@@ -84,6 +86,21 @@ def _flush_codex_transcript(state: SessionState, global_cfg: Dict[str, Any]) -> 
             model=str(new_cursor["current_model"]),
         )
     save_cursor(state.session_key, new_cursor)
+
+
+def _clear_stale_turn(session_key: str, stale_seq: Optional[int]) -> Optional[SessionState]:
+    if stale_seq is None:
+        return load_session(session_key)
+
+    def _clear(s: SessionState) -> None:
+        if s.active_turn_seq == stale_seq:
+            s.active_turn_seq = None
+        if stale_seq in s.superseded_turns:
+            s.superseded_turns = [t for t in s.superseded_turns if t != stale_seq]
+        if stale_seq in s.fenced_turns:
+            s.fenced_turns = [t for t in s.fenced_turns if t != stale_seq]
+
+    return update_session(session_key, _clear)
 
 
 def _emit_idempotent_idle(state: SessionState) -> None:
@@ -203,15 +220,10 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
             or state.active_turn_seq in state.fenced_turns
         )
     )
+    if taken_over:
+        state = _clear_stale_turn(key, state.active_turn_seq) or state
 
     if event in ("UserPromptSubmit", "PreModelRequest"):
-        if taken_over:
-            _emit_idempotent_idle(state)
-            wake_bridge(key)
-            return {
-                "decision": "block",
-                "reason": "Delta turn stopped: another collaborator took over this thread.",
-            }
         inbox_entries = drain_inbox(key)
         notes: List[str] = []
         for entry in inbox_entries:
@@ -255,11 +267,6 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {}
 
     if event == "PreToolUse":
-        if taken_over:
-            return {
-                "decision": "block",
-                "reason": "Delta thread turn was taken over by a collaborator.",
-            }
         return {}
 
     if event == "PostToolUse":

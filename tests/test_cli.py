@@ -11,6 +11,7 @@ from pathlib import Path
 from delta_bridge.cli import (
     DeltaCliError,
     DeltaError,
+    append_direct_message,
     check_contract,
     extract_next_sequence,
     org_list,
@@ -117,6 +118,45 @@ class TestCli(unittest.TestCase):
         self.assertEqual(extract_next_sequence({"producer": {"next_sequence": 0}}), 1)
         self.assertEqual(extract_next_sequence({}), 1)
         self.assertEqual(extract_next_sequence(None), 1)
+
+    def test_append_direct_message_wraps_agent_in_fresh_turn(self) -> None:
+        delta_bin, state_path = install_fake_delta(self.tmp_path)
+        os.environ["DELTA_BIN"] = str(delta_bin)
+        os.environ["FAKE_DELTA_STATE"] = str(state_path)
+        created = thread_create(source="antigravity", external_id="s_direct")
+        tid = created["thread_id"]
+
+        agent_res = append_direct_message(
+            tid,
+            source="antigravity",
+            external_id="s_direct",
+            producer_name="Antigravity",
+            text="Hello from fresh turn",
+            role="agent",
+        )
+        self.assertEqual(agent_res["turn_sequence"], 1)
+        self.assertEqual(agent_res["sequence"], 2)
+        self.assertEqual(agent_res["next_sequence"], 4)
+
+        fake_st = json.loads(state_path.read_text(encoding="utf-8"))
+        recs = fake_st["threads"]["antigravity:s_direct"]["records"]
+        self.assertEqual([r["sequence"] for r in recs], [1, 2, 3])
+        self.assertEqual([r["turnSequence"] for r in recs], [1, 1, 1])
+        self.assertEqual([r["update"]["sessionUpdate"] for r in recs], ["state_update", "agent_message", "state_update"])
+        self.assertEqual(recs[0]["update"]["state"], "running")
+        self.assertEqual(recs[2]["update"]["state"], "idle")
+
+        user_res = append_direct_message(
+            tid,
+            source="antigravity",
+            external_id="s_direct",
+            producer_name="Antigravity",
+            text="User note",
+            role="user",
+        )
+        self.assertEqual(user_res["sequence"], 4)
+        self.assertIsNone(user_res["turn_sequence"])
+        self.assertEqual(user_res["next_sequence"], 5)
 
 
 if __name__ == "__main__":

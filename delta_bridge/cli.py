@@ -411,6 +411,92 @@ def thread_append(
     return run_delta_raw_stdout(args, cwd=cwd, stdin_text=jsonl_payload, timeout=45)
 
 
+def append_direct_message(
+    thread: str,
+    *,
+    source: str,
+    external_id: str,
+    producer_name: str,
+    text: str,
+    role: str = "agent",
+    message_id: Optional[str] = None,
+    cwd: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Append a message via `delta thread append`, wrapping agent posts in a fresh turn."""
+    st = thread_status(thread, source=source, external_id=external_id, cwd=cwd)
+    start_seq = extract_next_sequence(st)
+    mid = message_id or f"{source}:{int(time.time() * 1000)}"
+
+    if role == "user":
+        envelope = {
+            "schemaVersion": 1,
+            "sequence": start_seq,
+            "update": {
+                "sessionUpdate": "user_message",
+                "messageId": mid,
+                "content": [{"type": "text", "text": text}],
+            },
+        }
+        raw_out = thread_append(
+            thread,
+            source=source,
+            external_id=external_id,
+            producer_name=producer_name,
+            jsonl_payload=json.dumps(envelope, ensure_ascii=False) + "\n",
+            acknowledge="local",
+            cwd=cwd,
+        )
+        return {
+            "sequence": start_seq,
+            "turn_sequence": None,
+            "next_sequence": start_seq + 1,
+            "message_id": mid,
+            "receipt": raw_out.strip(),
+        }
+
+    records = [
+        {
+            "schemaVersion": 1,
+            "sequence": start_seq,
+            "turnSequence": start_seq,
+            "update": {"sessionUpdate": "state_update", "state": "running"},
+        },
+        {
+            "schemaVersion": 1,
+            "sequence": start_seq + 1,
+            "turnSequence": start_seq,
+            "update": {
+                "sessionUpdate": "agent_message",
+                "messageId": mid,
+                "content": [{"type": "text", "text": text}],
+            },
+        },
+        {
+            "schemaVersion": 1,
+            "sequence": start_seq + 2,
+            "turnSequence": start_seq,
+            "update": {"sessionUpdate": "state_update", "state": "idle"},
+        },
+    ]
+    payload = "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records)
+    raw_out = thread_append(
+        thread,
+        source=source,
+        external_id=external_id,
+        producer_name=producer_name,
+        jsonl_payload=payload,
+        acknowledge="local",
+        cwd=cwd,
+    )
+    return {
+        "sequence": start_seq + 1,
+        "turn_sequence": start_seq,
+        "next_sequence": start_seq + 3,
+        "message_id": mid,
+        "receipt": raw_out.strip(),
+    }
+
+
 def thread_share(thread: str, *, visibility: str = "organization", cwd: Optional[str] = None) -> Any:
     return run_delta(["thread", "share", thread, "--visibility", visibility], cwd=cwd, timeout=30)
 

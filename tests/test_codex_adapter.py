@@ -179,9 +179,15 @@ class TestCodexAdapter(unittest.TestCase):
 
             sess = load_session(key)
             assert sess is not None and sess.active_turn_seq is not None
-            update_session(key, lambda s: s.fenced_turns.append(s.active_turn_seq))  # type: ignore[arg-type]
-            block_res = handle_hook({**base, "hook_event_name": "PreToolUse"})
-            self.assertEqual(block_res["decision"], "block")
+            stale_seq = sess.active_turn_seq
+            update_session(key, lambda s: s.fenced_turns.append(stale_seq))
+            pre_res = handle_hook({**base, "hook_event_name": "PreToolUse"})
+            self.assertNotEqual(pre_res.get("decision"), "block")
+
+            reloaded = load_session(key)
+            assert reloaded is not None
+            self.assertIsNone(reloaded.active_turn_seq)
+            self.assertNotIn(stale_seq, reloaded.fenced_turns)
 
             handle_hook({**base, "hook_event_name": "SessionEnd"})
             final_sess = load_session(key)

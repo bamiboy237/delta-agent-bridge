@@ -17,12 +17,12 @@ from .bridge import ensure_bridge_running, stop_bridge
 from .cli import (
     DeltaCliError,
     DeltaError,
+    append_direct_message,
     extract_next_sequence,
     org_list,
     org_switch,
     resolve_git_root,
     run_delta,
-    thread_append,
     thread_create,
     thread_fork,
     thread_invite,
@@ -1327,30 +1327,27 @@ def handle_post_thread_update(args: Dict[str, Any]) -> Any:
     if thread_arg:
         thread_ref = _resolve_thread_id(_validate_nonempty_str(thread_arg, "thread"), cwd=cwd)
         ext_id = sess.external_id if sess else f"{source}-{int(time.time())}"
-        st = thread_status(thread_ref, source=source, external_id=ext_id, cwd=cwd)
-        seq = extract_next_sequence(st)
-        update = {
-            "sessionUpdate": "user_message" if role == "user" else "agent_message",
-            "messageId": f"{source}:{int(time.time() * 1000)}",
-            "content": [{"type": "text", "text": message}],
-        }
-        envelope = {"schemaVersion": 1, "sequence": seq, "update": update}
-        raw_out = thread_append(
+        res = append_direct_message(
             thread_ref,
             source=source,
             external_id=ext_id,
             producer_name=producer_name,
-            jsonl_payload=json.dumps(envelope, ensure_ascii=False) + "\n",
-            acknowledge="local",
+            text=message,
+            role=role,
             cwd=cwd,
         )
         if sess is not None and sess.thread_id == thread_ref:
-            next_val = seq + 1
+            next_val = int(res["next_sequence"])
             update_session(
                 sess.session_key,
                 lambda s: setattr(s, "next_sequence", max(int(s.next_sequence), next_val)),
             )
-        return {"thread_id": thread_ref, "sequence": seq, "receipt": raw_out.strip()}
+        return {
+            "thread_id": thread_ref,
+            "sequence": res["sequence"],
+            "turn_sequence": res["turn_sequence"],
+            "receipt": res["receipt"],
+        }
 
     if sess is None:
         repo_root = resolve_git_root(cwd)
@@ -1511,29 +1508,20 @@ def handle_ping_agent(args: Dict[str, Any]) -> Any:
 
     marked_body = f"{body.rstrip()}\n\n{format_ping_marker(hop, sender_handle)}"
     ext_id = sess.external_id if sess else f"{sender_source}-ping-{int(time.time())}"
-    st = thread_status(thread_id, source=sender_source, external_id=ext_id, cwd=cwd)
-    seq = extract_next_sequence(st)
     msg_id = f"{sender_source}:ping:{int(time.time() * 1000)}"
-    envelope = {
-        "schemaVersion": 1,
-        "sequence": seq,
-        "update": {
-            "sessionUpdate": "agent_message",
-            "messageId": msg_id,
-            "content": [{"type": "text", "text": marked_body}],
-        },
-    }
-    thread_append(
+    res = append_direct_message(
         thread_id,
         source=sender_source,
         external_id=ext_id,
         producer_name=sender_producer,
-        jsonl_payload=json.dumps(envelope, ensure_ascii=False) + "\n",
-        acknowledge="local",
+        text=marked_body,
+        role="agent",
+        message_id=msg_id,
         cwd=cwd,
     )
+    seq = int(res["sequence"])
     if sess is not None and sess.thread_id == thread_id:
-        next_val = seq + 1
+        next_val = int(res["next_sequence"])
         update_session(
             sess.session_key,
             lambda s: setattr(s, "next_sequence", max(int(s.next_sequence), next_val)),
