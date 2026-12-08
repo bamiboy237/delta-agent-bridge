@@ -349,7 +349,7 @@ class BridgeCoordinator:
             return
 
         reg = list_participants(state.thread_id)
-        if not reg.get("auto_wake", True):
+        if not reg.get("auto_wake", False):
             return
         mentions = extract_mentions(text, reg.get("participants") or {})
         if my_handle not in mentions:

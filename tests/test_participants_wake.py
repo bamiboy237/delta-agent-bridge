@@ -119,6 +119,15 @@ class TestParticipantsWake(unittest.TestCase):
         marked = f"Reply\n\n{format_ping_marker(3, 'codex')}"
         self.assertEqual(extract_ping_meta(marked), (3, "codex"))
 
+        # Default auto_wake=False blocks passive mention claims unless require_auto_wake=False
+        off_ok, off_reason = claim_wake_dispatch(tid, "msg_off", "antigravity", hop=0)
+        self.assertFalse(off_ok)
+        self.assertEqual(off_reason, "auto_wake_disabled")
+
+        explicit_ok, _ = claim_wake_dispatch(tid, "msg_explicit", "antigravity", hop=0, require_auto_wake=False)
+        self.assertTrue(explicit_ok)
+
+        update_thread_wake_settings(tid, auto_wake=True)
         ok0, _ = claim_wake_dispatch(tid, "msg_1", "antigravity", hop=0)
         self.assertTrue(ok0)
         dup, reason_dup = claim_wake_dispatch(tid, "msg_1", "antigravity", hop=0)
@@ -161,7 +170,7 @@ class TestParticipantsWake(unittest.TestCase):
             )
             self.assertIn('sandbox_mode="workspace-write"', cdx_ed)
 
-        # Inbox-only participant (Zed) queues inbox entry instead of spawning CLI
+        # Inbox-only participant (Zed) skips passive wake when auto_wake is off, then queues when enabled
         zed_sess = get_or_create_session(source="zed", producer_name="Zed Agent", external_id="zed-2")
         register_participant(
             "thread_wake",
@@ -170,6 +179,19 @@ class TestParticipantsWake(unittest.TestCase):
             external_id="zed-2",
             session_key=zed_sess.session_key,
         )
+        res_off = wake_participant(
+            "thread_wake",
+            "zed",
+            sender_label="Antigravity",
+            sender_handle="antigravity",
+            message_text="@zed thoughts?",
+            message_id="m_zed_off",
+            hop=0,
+        )
+        self.assertEqual(res_off["status"], "skipped")
+        self.assertEqual(res_off["reason"], "auto_wake_disabled")
+
+        update_thread_wake_settings("thread_wake", auto_wake=True)
         res_zed = wake_participant(
             "thread_wake",
             "zed",
@@ -278,7 +300,7 @@ class TestParticipantsWake(unittest.TestCase):
         )
         listed = self._call_mcp("list_thread_participants", {"thread": "thread_1"})
         self.assertIn("previously Neon", listed["roster_summary"])
-        self.assertTrue(listed["auto_wake"])
+        self.assertFalse(listed["auto_wake"])
         self.assertEqual(listed["wake_mode"], "read_only")
         self.assertEqual(listed["max_hops"], 5)
 
@@ -286,6 +308,7 @@ class TestParticipantsWake(unittest.TestCase):
             "configure_auto_wake",
             {"thread": "thread_1", "wake_mode": "worktree_edit", "max_hops": 4},
         )
+        self.assertFalse(cfg["auto_wake"])
         self.assertEqual(cfg["wake_mode"], "worktree_edit")
         self.assertEqual(cfg["max_hops"], 4)
 
@@ -293,7 +316,7 @@ class TestParticipantsWake(unittest.TestCase):
             "register_participant",
             {"thread": "thread_1", "source": "codex", "model": "gpt-5.4", "session_id": "cx-mcp-1"},
         )
-        # Default wait=False starts wake asynchronously and returns immediately
+        # Explicit ping_agent works even while passive auto_wake=False; default wait=False starts async
         with patch("delta_bridge.mcp_server.threading.Thread") as thread_cls:
             async_ping = self._call_mcp(
                 "ping_agent",
@@ -309,7 +332,7 @@ class TestParticipantsWake(unittest.TestCase):
         self.assertEqual(async_ping["wake"]["wake_mode"], "worktree_edit")
         thread_cls.return_value.start.assert_called_once()
 
-        # Explicit wait=True runs headless wake synchronously
+        # Explicit wait=True runs headless wake synchronously even while passive auto_wake=False
         with patch("delta_bridge.wake.run_headless_wake", return_value="Checked from Codex"):
             ping_res = self._call_mcp(
                 "ping_agent",
@@ -324,6 +347,12 @@ class TestParticipantsWake(unittest.TestCase):
         self.assertEqual(ping_res["target"], "codex")
         self.assertEqual(ping_res["wake"]["status"], "replied")
         self.assertEqual(ping_res["wake"]["wake_mode"], "worktree_edit")
+
+        cfg_on = self._call_mcp(
+            "configure_auto_wake",
+            {"thread": "thread_1", "auto_wake": True},
+        )
+        self.assertTrue(cfg_on["auto_wake"])
 
     def test_run_headless_wake_falls_back_to_stateless_when_resume_fails(self) -> None:
         from unittest.mock import MagicMock

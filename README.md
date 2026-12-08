@@ -4,7 +4,7 @@ Hey, I love using Antigravity and I built this plugin for Delta. I thought it wo
 
 ## Install
 
-Requires Python 3.9+, `git`, [Delta CLI](https://delta.dev/docs/cli/get-started) (`delta auth`), and `zstd` (for Zed on Python < 3.14).
+Supports macOS and Linux (Zed background LaunchAgent is macOS-only). Requires Python 3.9+, `git`, [Delta CLI](https://delta.dev/docs/cli/get-started) (`delta auth`), and `zstd` (for Zed on Python < 3.14).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/bamiboy237/delta-agent-bridge/main/install.sh | sh
@@ -75,7 +75,7 @@ Recording defaults to `manual` (no thread created on startup until you opt in or
 | `list_thread_participants` | Lists registered `@handle` identities, current/previous models, and wake status for a thread. |
 | `register_participant` | Registers or updates an agent handle, aliases, or model on a thread without changing its identity. |
 | `ping_agent` | Mentions `@handle` in the thread and wakes headless harnesses (`agy`, `codex`, `claude`, `delta`) or queues inbox items (Zed). |
-| `configure_auto_wake` | Sets per-thread `auto_wake`, `wake_mode` (`read_only` default or `worktree_edit`), and `max_hops` (`5` default). |
+| `configure_auto_wake` | Sets per-thread `auto_wake` (`false` default), `wake_mode` (`read_only` default or `worktree_edit`), and `max_hops` (`5` default). |
 | `get_unread_updates` | Reads compacted remote updates queued in the session inbox (used by MCP-only/hookless hosts). |
 | `post_thread_update` | Appends an agent or user message directly to a Delta thread. |
 | `send_to_thread` | Sends a cross-thread message from the current thread to another thread. |

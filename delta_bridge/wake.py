@@ -225,6 +225,7 @@ def wake_participant(
     hop: int = 0,
     from_thread: Optional[str] = None,
     force: bool = False,
+    require_auto_wake: bool = True,
 ) -> Dict[str, Any]:
     reg = list_participants(thread_id)
     participant = get_participant(thread_id, target_handle)
@@ -254,7 +255,13 @@ def wake_participant(
         }
 
     if message_id and not force:
-        claimed, reason = claim_wake_dispatch(thread_id, message_id, canonical_handle, hop=hop)
+        claimed, reason = claim_wake_dispatch(
+            thread_id,
+            message_id,
+            canonical_handle,
+            hop=hop,
+            require_auto_wake=require_auto_wake,
+        )
         if not claimed:
             return {"status": "skipped", "handle": canonical_handle, "reason": reason}
 

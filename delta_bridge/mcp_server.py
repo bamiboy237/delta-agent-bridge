@@ -1533,7 +1533,13 @@ def handle_ping_agent(args: Dict[str, Any]) -> Any:
             if sender_handle == canonical_target:
                 wake_res = {"status": "skipped", "handle": canonical_target, "reason": "self_mention"}
             else:
-                claimed, reason = claim_wake_dispatch(thread_id, msg_id, canonical_target, hop=hop)
+                claimed, reason = claim_wake_dispatch(
+                    thread_id,
+                    msg_id,
+                    canonical_target,
+                    hop=hop,
+                    require_auto_wake=False,
+                )
                 if not claimed:
                     wake_res = {"status": "skipped", "handle": canonical_target, "reason": reason}
                 else:
@@ -1574,6 +1580,7 @@ def handle_ping_agent(args: Dict[str, Any]) -> Any:
                 message_id=msg_id,
                 hop=hop,
                 from_thread=sess.thread_id if sess else thread_id,
+                require_auto_wake=False,
             )
     elif wake_now and participant is None:
         wake_res = {

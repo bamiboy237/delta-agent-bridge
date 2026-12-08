@@ -58,7 +58,7 @@ def thread_registry_path(thread_id: str) -> Path:
 def _empty_registry(thread_id: str) -> Dict[str, Any]:
     return {
         "thread_id": thread_id,
-        "auto_wake": True,
+        "auto_wake": False,
         "wake_mode": "read_only",
         "max_hops": DEFAULT_MAX_HOPS,
         "participants": {},
@@ -71,7 +71,7 @@ def _load_unlocked(path: Path, thread_id: str) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return _empty_registry(thread_id)
     doc = _empty_registry(thread_id)
-    doc["auto_wake"] = bool(raw.get("auto_wake", True))
+    doc["auto_wake"] = bool(raw.get("auto_wake", False))
     mode = str(raw.get("wake_mode") or "read_only")
     doc["wake_mode"] = mode if mode in VALID_WAKE_MODES else "read_only"
     max_hops = raw.get("max_hops")
@@ -279,12 +279,13 @@ def claim_wake_dispatch(
     handle: str,
     *,
     hop: int,
+    require_auto_wake: bool = True,
 ) -> Tuple[bool, str]:
     clean_h = _clean_handle(handle)
     path = thread_registry_path(thread_id)
     with locked_file(path.with_suffix(".lock")):
         doc = _load_unlocked(path, thread_id)
-        if not doc.get("auto_wake", True):
+        if require_auto_wake and not doc.get("auto_wake", False):
             return False, "auto_wake_disabled"
         max_hops = int(doc.get("max_hops") or DEFAULT_MAX_HOPS)
         if hop >= max_hops:

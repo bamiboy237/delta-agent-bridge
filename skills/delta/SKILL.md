@@ -61,4 +61,4 @@ choose what to do for the current chat:
 
 - Call `list_thread_participants` to see every agent in the thread (`@antigravity`, `@codex`, `@zed`, `@delta`, etc.) and any silent model switches (for example `Neon` -> `Hydrogen`).
 - Call `ping_agent` to mention another agent with `@handle` and trigger its headless wake runner in `read_only` mode (or queue in inbox if inbox-only like Zed).
-- Call `configure_auto_wake` to toggle `auto_wake`, switch `wake_mode` (`read_only` vs `worktree_edit`), or adjust `max_hops` (default `5`).
+- Call `configure_auto_wake` to toggle `auto_wake` (`false` default), switch `wake_mode` (`read_only` vs `worktree_edit`), or adjust `max_hops` (default `5`).
