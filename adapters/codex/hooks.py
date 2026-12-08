@@ -7,15 +7,16 @@ import time
 from typing import Any, Dict, List, Optional
 
 from adapters.base import make_user_message
-from delta_bridge.bridge import ensure_bridge_running, stop_bridge
+from delta_bridge.bridge import ensure_bridge_running, flush_outbox_once, stop_bridge
 from delta_bridge.cli import DeltaError, check_contract, resolve_git_root
 from delta_bridge.config import load_global_config, resolve_organization, resolve_sync_mode
-from delta_bridge.outbox import enqueue_turn_start, enqueue_update
+from delta_bridge.outbox import enqueue_turn_start, enqueue_update, pending_count
 from delta_bridge.participants import register_participant
 from delta_bridge.state import (
     SessionState,
     drain_inbox,
     get_or_create_session,
+    is_pid_alive,
     load_cursor,
     load_session,
     save_cursor,
@@ -23,6 +24,7 @@ from delta_bridge.state import (
     update_session,
     wake_bridge,
 )
+from delta_bridge.supervisor import is_supervisor_alive
 
 from .translator import normalize_codex_user_message, translate_codex_delta
 
@@ -208,6 +210,15 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
         _emit_idempotent_idle(latest)
         wake_bridge(key)
         stop_bridge(key, wait_seconds=5.0)
+        after_stop = load_session(key) or latest
+        if (
+            after_stop.thread_id
+            and after_stop.mode not in ("paused", "disabled")
+            and not is_supervisor_alive()
+            and not is_pid_alive(after_stop.bridge_pid)
+            and pending_count(key) > 0
+        ):
+            flush_outbox_once(key, max_batches=3)
         return {}
 
     if state.mode != "paused" and (state.sync_mode != "manual" or state.thread_id):
@@ -279,6 +290,14 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
         latest = load_session(key) or state
         _emit_idempotent_idle(latest)
         wake_bridge(key)
+        if (
+            latest.thread_id
+            and latest.mode not in ("paused", "disabled")
+            and not is_supervisor_alive()
+            and not is_pid_alive(latest.bridge_pid)
+            and pending_count(key) > 0
+        ):
+            flush_outbox_once(key, max_batches=3)
         return {}
 
     return {}

@@ -4,7 +4,7 @@ Hey, I love using Antigravity and I built this plugin for Delta. I thought it wo
 
 ## Install
 
-Supports macOS and Linux (Zed background LaunchAgent is macOS-only). Requires Python 3.9+, `git`, [Delta CLI](https://delta.dev/docs/cli/get-started) (`delta auth`), and `zstd` (for Zed on Python < 3.14).
+Supports macOS and Linux (`launchd` / `systemd --user` supervisor daemon). Requires Python 3.9+, `git`, [Delta CLI](https://delta.dev/docs/cli/get-started) (`delta auth`), and `zstd` (for Zed on Python < 3.14).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/bamiboy237/delta-agent-bridge/main/install.sh | sh
@@ -94,7 +94,8 @@ Recording defaults to `manual` (no thread created on startup until you opt in or
 delta-agent detect              # Scan for installed agents
 delta-agent install             # Interactive agent picker
 delta-agent register <name> --mcp-config <path>
-delta-agent doctor              # Check Delta CLI, contract, org, zstd, and agents
+delta-agent doctor              # Check Delta CLI, contract, org, zstd, supervisor, and agents
+delta-agent serve               # Run persistent delta-bridge supervisor daemon
 delta-agent update              # Fast-forward update from GitHub
 delta-agent uninstall <agents>  # Remove delta-agent-bridge entries only
 ```

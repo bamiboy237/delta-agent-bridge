@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .cli import (
     DeltaCliError,
@@ -54,6 +54,70 @@ from .state import (
     update_session,
 )
 from .subagents import process_pending_children
+
+
+def _append_outbox_batch(
+    session_key: str,
+    state: SessionState,
+    pending: List[Tuple[int, Path]],
+    *,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Tuple[int, str, Optional[float]]:
+    """Send one packed batch from `pending` via `delta thread append`.
+
+    Returns `(confirmed_count, status, retry_delay_seconds)` where `status` is one of
+    `'ok'`, `'empty'`, `'reload_required'`, `'retryable'`, `'error'`.
+    """
+    try:
+        payload, records, files = pack_batch(pending)
+    except DeltaError as exc:
+        update_session(session_key, lambda s: setattr(s, "last_error", str(exc)))
+        if log_fn:
+            log_fn(f"outbox pack error: {exc}")
+        return 0, "error", None
+
+    if not records:
+        return 0, "empty", None
+
+    try:
+        stdout = thread_append(
+            state.thread_id or "",
+            source=state.source,
+            external_id=state.external_id,
+            producer_name=state.producer_name,
+            jsonl_payload=payload,
+            acknowledge="local",
+            cwd=state.cwd,
+        )
+        confirmed, fenced_turns = parse_append_receipts(stdout, state.thread_id or "", records)
+        if confirmed > 0:
+            delete_confirmed_files(files[:confirmed])
+        if fenced_turns:
+            def _mark_fenced(s: SessionState) -> None:
+                for t in fenced_turns:
+                    if t not in s.fenced_turns:
+                        s.fenced_turns.append(t)
+            update_session(session_key, _mark_fenced)
+        return confirmed, ("ok" if confirmed >= len(records) else "partial"), None
+    except DeltaCliError as exc:
+        if exc.code == "reload_required" or "reload_required" in str(exc).lower():
+            def _set_reload(s: SessionState) -> None:
+                s.reload_required = True
+                s.last_error = str(exc)
+            update_session(session_key, _set_reload)
+            return 0, "reload_required", None
+        if exc.retryable:
+            delay = (exc.retry_after_ms / 1000.0) if exc.retry_after_ms else None
+            return 0, "retryable", delay
+        update_session(session_key, lambda s: setattr(s, "last_error", str(exc)))
+        if log_fn:
+            log_fn(f"non-retryable append failure: {exc}")
+        return 0, "error", None
+    except DeltaError as exc:
+        update_session(session_key, lambda s: setattr(s, "last_error", str(exc)))
+        if log_fn:
+            log_fn(f"append failure: {exc}")
+        return 0, "error", None
 
 
 class BridgeCoordinator:
@@ -526,70 +590,41 @@ class BridgeCoordinator:
             return
 
         while pending and not self.stop_event.is_set():
-            try:
-                payload, records, files = pack_batch(pending)
-            except DeltaError as exc:
-                update_session(self.session_key, lambda s: setattr(s, "last_error", str(exc)))
-                self.log(f"outbox pack error: {exc}")
-                return
-            if not records:
+            confirmed, status, retry_delay = _append_outbox_batch(
+                self.session_key,
+                state,
+                pending,
+                log_fn=self.log,
+            )
+            if status == "empty":
                 break
-            try:
-                stdout = thread_append(
-                    state.thread_id,
-                    source=state.source,
-                    external_id=state.external_id,
-                    producer_name=state.producer_name,
-                    jsonl_payload=payload,
-                    acknowledge="local",
-                    cwd=state.cwd,
-                )
-                confirmed, fenced_turns = parse_append_receipts(stdout, state.thread_id, records)
-                if confirmed > 0:
-                    delete_confirmed_files(files[:confirmed])
-                if fenced_turns:
-                    def _mark_fenced(s: SessionState) -> None:
-                        for t in fenced_turns:
-                            if t not in s.fenced_turns:
-                                s.fenced_turns.append(t)
-                    update_session(self.session_key, _mark_fenced)
-                self._backoff_seconds = 1.0
-                if confirmed < len(records):
-                    break
-                pending = list_pending_files(self.session_key)
-            except DeltaCliError as exc:
-                if exc.code == "reload_required" or "reload_required" in str(exc).lower():
-                    def _set_reload(s: SessionState) -> None:
-                        s.reload_required = True
-                        s.last_error = str(exc)
-                    update_session(self.session_key, _set_reload)
-                    if not self._reload_notice_sent:
-                        append_inbox_entry(
-                            self.session_key,
-                            {
-                                "type": "notice",
-                                "model": (
-                                    "[Delta] Sync paused (`reload_required`): remote thread diverged while offline. "
-                                    "Open the thread in Delta and choose Fork & Restore or Discard Changes, or run "
-                                    "`delta thread fork` then `delta thread discard --force`."
-                                ),
-                                "user_markdown": "**Delta sync paused (`reload_required`):** resolve the offline conflict in Delta (`Fork & Restore` or `Discard Changes`).",
-                            },
-                        )
-                        self._reload_notice_sent = True
-                    return
-                if exc.retryable:
-                    delay = (exc.retry_after_ms / 1000.0) if exc.retry_after_ms else self._backoff_seconds
-                    self._next_flush_retry = time.time() + min(60.0, delay)
-                    self._backoff_seconds = min(60.0, self._backoff_seconds * 2.0)
-                    return
-                update_session(self.session_key, lambda s: setattr(s, "last_error", str(exc)))
-                self.log(f"non-retryable append failure: {exc}")
+            if status == "reload_required":
+                if not self._reload_notice_sent:
+                    append_inbox_entry(
+                        self.session_key,
+                        {
+                            "type": "notice",
+                            "model": (
+                                "[Delta] Sync paused (`reload_required`): remote thread diverged while offline. "
+                                "Open the thread in Delta and choose Fork & Restore or Discard Changes, or run "
+                                "`delta thread fork` then `delta thread discard --force`."
+                            ),
+                            "user_markdown": "**Delta sync paused (`reload_required`):** resolve the offline conflict in Delta (`Fork & Restore` or `Discard Changes`).",
+                        },
+                    )
+                    self._reload_notice_sent = True
                 return
-            except DeltaError as exc:
-                update_session(self.session_key, lambda s: setattr(s, "last_error", str(exc)))
-                self.log(f"append failure: {exc}")
+            if status == "retryable":
+                delay = retry_delay if retry_delay is not None else self._backoff_seconds
+                self._next_flush_retry = time.time() + min(60.0, delay)
+                self._backoff_seconds = min(60.0, self._backoff_seconds * 2.0)
                 return
+            if status == "error":
+                return
+            self._backoff_seconds = 1.0
+            if status != "ok" or confirmed == 0:
+                break
+            pending = list_pending_files(self.session_key)
 
     def _shutdown_children(self) -> None:
         for proc in (self.watch_proc, self.mount_proc):
@@ -680,12 +715,8 @@ class BridgeCoordinator:
             time.sleep(0.1)
 
 
-def ensure_bridge_running(session_key: str) -> Optional[int]:
-    """Spawn `bin/delta-bridge` detached if not already running for `session_key`."""
-    state = load_session(session_key)
-    if state and is_pid_alive(state.bridge_pid):
-        return state.bridge_pid
-
+def spawn_bridge_process(session_key: str) -> subprocess.Popen[Any]:
+    """Spawn `bin/delta-bridge` directly for `session_key` and record its PID."""
     repo_root = Path(__file__).resolve().parent.parent
     bridge_bin = repo_root / "bin" / "delta-bridge"
     sdir = session_dir_for(session_key)
@@ -705,7 +736,64 @@ def ensure_bridge_running(session_key: str) -> Optional[int]:
             start_new_session=True,
         )
     update_session(session_key, lambda s: setattr(s, "bridge_pid", proc.pid))
+    return proc
+
+
+def ensure_bridge_running(
+    session_key: str,
+    *,
+    wait_for_supervisor: float = 0.0,
+) -> Optional[int]:
+    """Ensure a `delta-bridge` worker is running, delegating to the supervisor when active."""
+    state = load_session(session_key)
+    if state and is_pid_alive(state.bridge_pid):
+        return state.bridge_pid
+
+    from .supervisor import notify_supervisor
+
+    if notify_supervisor(session_key):
+        if wait_for_supervisor > 0:
+            deadline = time.time() + wait_for_supervisor
+            while time.time() < deadline:
+                latest = load_session(session_key)
+                if latest and is_pid_alive(latest.bridge_pid):
+                    return latest.bridge_pid
+                time.sleep(0.05)
+        latest = load_session(session_key)
+        if latest and is_pid_alive(latest.bridge_pid):
+            return latest.bridge_pid
+        return None
+
+    proc = spawn_bridge_process(session_key)
     return proc.pid
+
+
+def flush_outbox_once(session_key: str, *, max_batches: int = 5) -> int:
+    """Synchronously drain up to `max_batches` when no live bridge holds `bridge.lock`."""
+    state = load_session(session_key)
+    if (
+        state is None
+        or not state.thread_id
+        or state.mode in ("paused", "disabled")
+        or state.reload_required
+        or is_pid_alive(state.bridge_pid)
+    ):
+        return 0
+
+    sdir = session_dir_for(session_key)
+    total_confirmed = 0
+    with locked_file(sdir / "bridge.lock", blocking=False) as acquired:
+        if not acquired:
+            return 0
+        for _ in range(max(1, int(max_batches))):
+            pending = list_pending_files(session_key)
+            if not pending:
+                break
+            confirmed, status, _ = _append_outbox_batch(session_key, state, pending)
+            total_confirmed += confirmed
+            if confirmed == 0 or status != "ok":
+                break
+    return total_confirmed
 
 
 def stop_bridge(session_key: str, *, wait_seconds: float = 10.0) -> None:

@@ -9,18 +9,22 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from delta_bridge.bridge import BridgeCoordinator, ensure_bridge_running, stop_bridge
-from delta_bridge.config import load_global_config, save_global_config
+from delta_bridge.bridge import BridgeCoordinator, ensure_bridge_running, flush_outbox_once, stop_bridge
+from delta_bridge.config import data_dir, load_global_config, save_global_config
 from delta_bridge.outbox import enqueue_update, list_pending_files
 from delta_bridge.state import (
     acquire_shared_mount,
+    atomic_write_json,
     drain_inbox,
     get_or_create_session,
     is_pid_alive,
     load_session,
+    locked_file,
     release_shared_mount,
     session_dir_for,
+    update_session,
 )
+from delta_bridge.supervisor import BridgeSupervisor
 from tests.fakes import install_fake_delta
 
 
@@ -181,6 +185,154 @@ class TestBridge(unittest.TestCase):
         reloaded = load_session(sess.session_key)
         assert reloaded is not None
         self.assertIsNone(reloaded.bridge_pid)
+
+    def test_ensure_bridge_running_delegates_to_live_supervisor(self) -> None:
+        from unittest.mock import patch
+
+        atomic_write_json(
+            data_dir() / "supervisor.json",
+            {"pid": os.getpid(), "started_at": 1.0, "data_dir": str(data_dir())},
+        )
+        sess = get_or_create_session(
+            source="antigravity",
+            producer_name="Antigravity",
+            external_id="sup-delegate-1",
+            cwd=str(self.tmp_path),
+            sync_mode="private",
+        )
+        with patch("delta_bridge.bridge.spawn_bridge_process") as spawn_mock, patch(
+            "delta_bridge.supervisor.is_pid_alive",
+            return_value=True,
+        ), patch("delta_bridge.supervisor.os.kill") as kill_mock:
+            pid = ensure_bridge_running(sess.session_key)
+
+        self.assertIsNone(pid)
+        spawn_mock.assert_not_called()
+        kill_mock.assert_called_once()
+        self.assertTrue((data_dir() / "supervisor.wake").is_file())
+
+    def test_supervisor_reconcile_spawns_reaps_and_filters(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import time
+
+        now = time.time()
+        # Eligible: recorded session with recent activity
+        s_active = get_or_create_session(
+            source="antigravity",
+            producer_name="Antigravity",
+            external_id="sup-active",
+            cwd=str(self.tmp_path),
+            sync_mode="private",
+        )
+        # Ineligible: paused session
+        s_paused = get_or_create_session(
+            source="antigravity",
+            producer_name="Antigravity",
+            external_id="sup-paused",
+            cwd=str(self.tmp_path),
+            sync_mode="private",
+            mode="paused",
+        )
+        # Ineligible: manual without thread_id
+        s_manual = get_or_create_session(
+            source="codex",
+            producer_name="Codex CLI",
+            external_id="sup-manual",
+            cwd=str(self.tmp_path),
+            sync_mode="manual",
+        )
+        # Ineligible: stale idle session with empty outbox
+        s_stale = get_or_create_session(
+            source="codex",
+            producer_name="Codex CLI",
+            external_id="sup-stale",
+            cwd=str(self.tmp_path),
+            sync_mode="private",
+        )
+        update_session(s_stale.session_key, lambda s: setattr(s, "last_activity_ts", now - 7200))
+        # Eligible via non-empty outbox even if old
+        s_pending = get_or_create_session(
+            source="codex",
+            producer_name="Codex CLI",
+            external_id="sup-pending",
+            cwd=str(self.tmp_path),
+            sync_mode="private",
+        )
+        update_session(s_pending.session_key, lambda s: setattr(s, "last_activity_ts", now - 7200))
+        enqueue_update(s_pending.session_key, {"sessionUpdate": "user_message", "messageId": "m1", "content": [{"type": "text", "text": "queued"}]})
+
+        sup = BridgeSupervisor()
+        stale_child = MagicMock()
+        stale_child.poll.return_value = 0
+        sup.children["exited__old"] = stale_child
+
+        procs = {}
+
+        def _fake_spawn(session_key: str):
+            p = MagicMock()
+            p.pid = 50000 + len(procs)
+            p.poll.return_value = None
+            procs[session_key] = p
+            update_session(session_key, lambda s, pid=p.pid: setattr(s, "bridge_pid", pid))
+            return p
+
+        with patch("delta_bridge.bridge.spawn_bridge_process", side_effect=_fake_spawn), patch(
+            "delta_bridge.supervisor.is_pid_alive",
+            side_effect=lambda pid: isinstance(pid, int) and pid >= 50000,
+        ):
+            spawned = sup.reconcile_once()
+            self.assertNotIn("exited__old", sup.children)
+            self.assertEqual(set(spawned), {s_active.session_key, s_pending.session_key})
+            self.assertNotIn(s_paused.session_key, spawned)
+            self.assertNotIn(s_manual.session_key, spawned)
+            self.assertNotIn(s_stale.session_key, spawned)
+
+            # Second pass skips already-running children
+            spawned2 = sup.reconcile_once()
+            self.assertEqual(spawned2, [])
+
+    def test_flush_outbox_once_drains_or_skips_when_locked(self) -> None:
+        repo = self.tmp_path / "sync_repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        delta_bin, state_path = install_fake_delta(
+            self.tmp_path,
+            {
+                "contract": {"operation": "contract", "min": 8, "max": 13},
+                "orgs": [{"id": "org_1", "name": "Test Org", "current": True}],
+                "threads": {"thread_sync_1": {"title": "Sync", "messages": []}},
+                "worktrees": [],
+                "append_mode": "ok",
+                "calls": [],
+            },
+        )
+        os.environ["DELTA_BIN"] = str(delta_bin)
+        os.environ["FAKE_DELTA_STATE"] = str(state_path)
+
+        sess = get_or_create_session(
+            source="antigravity",
+            producer_name="Antigravity",
+            external_id="sync-flush-1",
+            cwd=str(repo),
+            repo_root=str(repo),
+            mode="recorded",
+            sync_mode="private",
+        )
+        update_session(sess.session_key, lambda s: setattr(s, "thread_id", "thread_sync_1"))
+        enqueue_update(sess.session_key, {"sessionUpdate": "user_message", "messageId": "m1", "content": [{"type": "text", "text": "Hello"}]})
+        enqueue_update(sess.session_key, {"sessionUpdate": "agent_message", "messageId": "m2", "content": [{"type": "text", "text": "World"}]})
+
+        # Skips if bridge.lock is already held
+        lock_path = session_dir_for(sess.session_key) / "bridge.lock"
+        with locked_file(lock_path, blocking=False) as acquired:
+            self.assertTrue(acquired)
+            self.assertEqual(flush_outbox_once(sess.session_key), 0)
+        self.assertEqual(len(list_pending_files(sess.session_key)), 2)
+
+        # Drains synchronously once lock is free and bridge is dead
+        confirmed = flush_outbox_once(sess.session_key)
+        self.assertEqual(confirmed, 2)
+        self.assertEqual(list_pending_files(sess.session_key), [])
 
 
 if __name__ == "__main__":

@@ -10,15 +10,16 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from delta_bridge.bridge import ensure_bridge_running
+from delta_bridge.bridge import ensure_bridge_running, flush_outbox_once
 from delta_bridge.cli import DeltaError, check_contract, find_delta_bin, resolve_git_root
 from delta_bridge.config import load_global_config, resolve_organization, resolve_sync_mode
-from delta_bridge.outbox import enqueue_turn_start, enqueue_update
+from delta_bridge.outbox import enqueue_turn_start, enqueue_update, pending_count
 from delta_bridge.participants import register_participant
 from delta_bridge.state import (
     SessionState,
     drain_inbox,
     get_or_create_session,
+    is_pid_alive,
     load_cursor,
     load_session,
     save_cursor,
@@ -26,6 +27,7 @@ from delta_bridge.state import (
     update_session,
     wake_bridge,
 )
+from delta_bridge.supervisor import is_supervisor_alive
 from delta_bridge.subagents import record_spawned_subagent, resolve_child_for_startup
 
 from .translator import translate_transcript_delta
@@ -325,6 +327,14 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
         latest = load_session(key) or state
         _emit_idempotent_idle(latest)
         wake_bridge(key)
+        if (
+            latest.thread_id
+            and latest.mode not in ("paused", "disabled")
+            and not is_supervisor_alive()
+            and not is_pid_alive(latest.bridge_pid)
+            and pending_count(key) > 0
+        ):
+            flush_outbox_once(key, max_batches=3)
         return {}
 
     return {}

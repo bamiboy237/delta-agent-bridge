@@ -22,8 +22,11 @@ from .cli import DeltaError, check_contract, find_delta_bin, org_list
 from .config import data_dir, load_global_config
 from .registry import AgentSpec, all_agents, detect_agents, register_custom_agent
 from .state import atomic_write_json, is_pid_alive, list_sessions
+from .supervisor import BridgeSupervisor, is_supervisor_alive, supervisor_pid
 
 LAUNCH_AGENT_LABEL = "dev.delta.agent-bridge.zed"
+DAEMON_LAUNCH_AGENT_LABEL = "dev.delta.agent-bridge.daemon"
+SYSTEMD_UNIT_NAME = "delta-agent-bridge.service"
 
 
 def repo_root() -> Path:
@@ -321,6 +324,109 @@ def _uninstall_zed_service(home: Path, *, dry_run: bool = False) -> Optional[str
     return str(plist_path)
 
 
+def _install_daemon_service(root: Path, home: Path, *, dry_run: bool = False) -> Optional[str]:
+    """Install the persistent `delta-agent serve` user daemon (LaunchAgent or systemd --user)."""
+    sys_name = platform.system()
+    py = sys.executable or "/usr/bin/python3"
+    agent_bin = str(root / "bin" / "delta-agent")
+    env_path = f"{home / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+    if sys_name == "Darwin":
+        plist_path = home / "Library" / "LaunchAgents" / f"{DAEMON_LAUNCH_AGENT_LABEL}.plist"
+        if dry_run:
+            return str(plist_path)
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        log_dir = home / ".local" / "state" / "delta-agent-bridge"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{DAEMON_LAUNCH_AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{py}</string>
+    <string>{agent_bin}</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>{home}</string>
+    <key>PATH</key>
+    <string>{env_path}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{log_dir}/supervisor.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>{log_dir}/supervisor.err.log</string>
+</dict>
+</plist>
+"""
+        plist_path.write_text(plist, encoding="utf-8")
+        subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, check=False)
+        subprocess.run(["launchctl", "load", str(plist_path)], capture_output=True, check=False)
+        return str(plist_path)
+
+    if sys_name == "Linux":
+        unit_path = home / ".config" / "systemd" / "user" / SYSTEMD_UNIT_NAME
+        if dry_run:
+            return str(unit_path)
+        unit_path.parent.mkdir(parents=True, exist_ok=True)
+        unit_text = (
+            "[Unit]\n"
+            "Description=Delta Agent Bridge Supervisor\n"
+            "After=default.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"ExecStart={shlex.quote(py)} {shlex.quote(agent_bin)} serve\n"
+            f"Environment=HOME={home}\n"
+            f"Environment=PATH={env_path}\n"
+            "Restart=always\n"
+            "RestartSec=2\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
+        unit_path.write_text(unit_text, encoding="utf-8")
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
+            subprocess.run(["systemctl", "--user", "enable", "--now", SYSTEMD_UNIT_NAME], capture_output=True, check=False)
+        return str(unit_path)
+
+    return None
+
+
+def _uninstall_daemon_service(home: Path, *, dry_run: bool = False) -> Optional[str]:
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        plist_path = home / "Library" / "LaunchAgents" / f"{DAEMON_LAUNCH_AGENT_LABEL}.plist"
+        if not plist_path.exists():
+            return None
+        if not dry_run:
+            subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, check=False)
+            plist_path.unlink(missing_ok=True)
+        return str(plist_path)
+
+    if sys_name == "Linux":
+        unit_path = home / ".config" / "systemd" / "user" / SYSTEMD_UNIT_NAME
+        if not unit_path.exists():
+            return None
+        if not dry_run:
+            if shutil.which("systemctl"):
+                subprocess.run(["systemctl", "--user", "disable", "--now", SYSTEMD_UNIT_NAME], capture_output=True, check=False)
+            unit_path.unlink(missing_ok=True)
+            if shutil.which("systemctl"):
+                subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
+        return str(unit_path)
+
+    return None
+
+
 def is_agent_installed(spec: AgentSpec, *, home: Optional[Path] = None) -> bool:
     h = home or Path.home()
     root = repo_root()
@@ -503,6 +609,8 @@ def run_doctor(*, home: Optional[Path] = None) -> Dict[str, Any]:
     report["global_config"] = load_global_config()
     report["agents"] = detect_agents(home=h, installed_checker=lambda s: is_agent_installed(s, home=h))
     sessions = list_sessions()
+    report["supervisor_pid"] = supervisor_pid()
+    report["supervisor_alive"] = is_supervisor_alive()
     report["active_bridges"] = [
         {"session_key": s.session_key, "mode": s.mode, "thread_id": s.thread_id, "bridge_pid": s.bridge_pid}
         for s in sessions
@@ -695,6 +803,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_zed.add_argument("--poll-seconds", type=float, default=3.0)
     p_zed.add_argument("--db-path", help="Override path to Zed threads.db")
 
+    p_srv = sub.add_parser("serve", help="Run persistent delta-bridge supervisor daemon")
+    p_srv.add_argument("--once", action="store_true", help="Reconcile active sessions once and exit")
+    p_srv.add_argument("--poll-seconds", type=float, default=1.0)
+
     args = parser.parse_args(argv)
     home = Path.home()
 
@@ -735,7 +847,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             install_agent(spec, home=home, dry_run=args.dry_run, no_service=args.no_service)
             for spec in targets
         ]
-        payload = {"cli_symlink": str(cli_link), "installed": results}
+        daemon_svc: Optional[str] = None
+        if not args.no_service and targets:
+            daemon_svc = _install_daemon_service(repo_root(), home, dry_run=args.dry_run)
+        payload = {"cli_symlink": str(cli_link), "installed": results, "daemon_service": daemon_svc}
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
@@ -743,6 +858,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"{prefix}CLI: {cli_link}")
             for r in results:
                 print(f"  + {r['agent']:14s} {', '.join(r['actions'])}")
+            if daemon_svc:
+                print(f"  + {'supervisor':14s} install daemon service {daemon_svc}")
             print("Run `delta-agent doctor` to verify Delta CLI, org, and agent status.")
         return 0
 
@@ -753,12 +870,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             targets = [catalog[n] for n in args.agents if n in catalog]
         results = [uninstall_agent(spec, home=home, dry_run=args.dry_run) for spec in targets]
+        remaining_installed = [
+            s
+            for s in catalog.values()
+            if (not args.dry_run or s not in targets) and is_agent_installed(s, home=home)
+        ]
+        daemon_removed: Optional[str] = None
+        if args.all or not remaining_installed:
+            daemon_removed = _uninstall_daemon_service(home, dry_run=args.dry_run)
         if args.json:
-            print(json.dumps({"uninstalled": results}, indent=2))
+            print(json.dumps({"uninstalled": results, "daemon_service": daemon_removed}, indent=2))
         else:
             for r in results:
                 if r["actions"]:
                     print(f"  - {r['agent']:14s} {', '.join(r['actions'])}")
+            if daemon_removed:
+                print(f"  - {'supervisor':14s} uninstall daemon service {daemon_removed}")
         return 0
 
     if args.command == "register":
@@ -798,6 +925,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Zed DB:     {zed_tag:9s} {rep.get('zed_db_path') or 'not found'}")
             installed_names = [a["name"] for a in rep.get("agents", []) if a.get("installed")]
             print(f"Installed:  {', '.join(installed_names) if installed_names else 'none'}")
+            sup_line = (
+                f"[ok]      pid={rep.get('supervisor_pid')}"
+                if rep.get("supervisor_alive")
+                else "[stopped] run `delta-agent install` or `delta-agent serve`"
+            )
+            print(f"Supervisor: {sup_line}")
+            print(f"Bridges:    {len(rep.get('active_bridges') or [])} running")
         return 0 if rep.get("ok") else 1
 
     if args.command == "update":
@@ -823,5 +957,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             once=args.once,
             backfill=args.backfill,
         )
+
+    if args.command == "serve":
+        return BridgeSupervisor().run(poll_seconds=args.poll_seconds, once=args.once)
 
     return 1

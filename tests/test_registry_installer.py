@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 
 from delta_bridge.installer import (
+    _install_daemon_service,
+    _uninstall_daemon_service,
     default_selected_agents,
     install_agent,
     is_agent_installed,
@@ -167,7 +169,7 @@ class TestRegistryInstaller(unittest.TestCase):
         env["DELTA_AGENT_BRIDGE_HOME"] = str(share_dir)
 
         proc = subprocess.run(
-            ["sh", str(script_copy), "antigravity", "--yes", "--json"],
+            ["sh", str(script_copy), "antigravity", "--yes", "--no-service", "--json"],
             env=env,
             capture_output=True,
             text=True,
@@ -185,6 +187,38 @@ class TestRegistryInstaller(unittest.TestCase):
         upd = run_update(target_dir=share_dir)
         self.assertFalse(upd["updated"])
         self.assertEqual(upd["before"], upd["after"])
+
+    def test_daemon_service_writes_macos_plist_and_linux_systemd_unit(self) -> None:
+        from unittest.mock import patch
+
+        repo_root = Path(__file__).resolve().parent.parent
+        with patch("delta_bridge.installer.platform.system", return_value="Darwin"), patch(
+            "delta_bridge.installer.subprocess.run"
+        ) as run_mock:
+            plist_str = _install_daemon_service(repo_root, self.home)
+            self.assertIsNotNone(plist_str)
+            plist_path = Path(str(plist_str))
+            self.assertTrue(plist_path.is_file())
+            plist_text = plist_path.read_text(encoding="utf-8")
+            self.assertIn("dev.delta.agent-bridge.daemon", plist_text)
+            self.assertIn("<string>serve</string>", plist_text)
+            self.assertGreaterEqual(run_mock.call_count, 2)
+            _uninstall_daemon_service(self.home)
+            self.assertFalse(plist_path.exists())
+
+        with patch("delta_bridge.installer.platform.system", return_value="Linux"), patch(
+            "delta_bridge.installer.shutil.which", return_value="/usr/bin/systemctl"
+        ), patch("delta_bridge.installer.subprocess.run") as run_mock:
+            unit_str = _install_daemon_service(repo_root, self.home)
+            self.assertIsNotNone(unit_str)
+            unit_path = Path(str(unit_str))
+            self.assertTrue(unit_path.is_file())
+            unit_text = unit_path.read_text(encoding="utf-8")
+            self.assertIn("ExecStart=", unit_text)
+            self.assertIn("serve", unit_text)
+            self.assertGreaterEqual(run_mock.call_count, 2)
+            _uninstall_daemon_service(self.home)
+            self.assertFalse(unit_path.exists())
 
 
 if __name__ == "__main__":

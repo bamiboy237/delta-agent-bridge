@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import HARD_MAX_CHARS, MAX_MESSAGES_PER_CALL, __version__
-from .bridge import ensure_bridge_running, stop_bridge
+from .bridge import ensure_bridge_running, flush_outbox_once, stop_bridge
 from .cli import (
     DeltaCliError,
     DeltaError,
@@ -60,6 +60,7 @@ from .state import (
     update_session,
     wake_bridge,
 )
+from .supervisor import is_supervisor_alive
 from .wake import wake_participant
 
 SERVER_NAME = "delta"
@@ -265,15 +266,41 @@ def _require_session(args: Dict[str, Any]) -> SessionState:
     return sess
 
 
+def _ensure_bridge_and_wait(session_key: str, *, wait_seconds: float = 1.0) -> Optional[int]:
+    pid = ensure_bridge_running(session_key)
+    if pid is not None or wait_seconds <= 0 or not is_supervisor_alive():
+        return pid
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        latest = load_session(session_key)
+        if latest and is_pid_alive(latest.bridge_pid):
+            return latest.bridge_pid
+        time.sleep(0.05)
+    return None
+
+
 def _wait_for_outbox_drain(session_key: str, *, timeout_seconds: float = 4.0) -> int:
+    _ensure_bridge_and_wait(session_key, wait_seconds=0.5)
     wake_bridge(session_key)
-    deadline = time.time() + timeout_seconds
+    start = time.time()
+    deadline = start + timeout_seconds
     while time.time() < deadline:
         rem = pending_count(session_key)
         if rem == 0:
             return 0
+        if time.time() - start >= 1.0:
+            sess = load_session(session_key)
+            if not (sess and is_pid_alive(sess.bridge_pid)):
+                flush_outbox_once(session_key, max_batches=10)
+                return pending_count(session_key)
         time.sleep(0.1)
-    return pending_count(session_key)
+    rem = pending_count(session_key)
+    if rem > 0:
+        sess = load_session(session_key)
+        if not (sess and is_pid_alive(sess.bridge_pid)):
+            flush_outbox_once(session_key, max_batches=10)
+            rem = pending_count(session_key)
+    return rem
 
 
 # ---------------------------------------------------------------------------
@@ -913,6 +940,7 @@ def handle_recording_status(args: Dict[str, Any]) -> Any:
         "unread_inbox_items": len(peek_inbox(sess.session_key)),
         "bridge_pid": sess.bridge_pid,
         "bridge_alive": is_pid_alive(sess.bridge_pid),
+        "supervisor_alive": is_supervisor_alive(),
         "reload_required": sess.reload_required,
         "last_error": sess.last_error,
         "delta_status": remote_status,
@@ -926,7 +954,7 @@ def _activate_manual_session(
 ) -> SessionState:
     """Create a Delta thread for an unattached/manual session and flush any existing transcript."""
     if sess.thread_id:
-        ensure_bridge_running(sess.session_key)
+        _ensure_bridge_and_wait(sess.session_key, wait_seconds=1.0)
         return sess
 
     global_cfg = load_global_config()
@@ -987,7 +1015,7 @@ def _activate_manual_session(
             update_session(updated.session_key, lambda s: setattr(s, "title_sent", True))
         save_cursor(updated.session_key, new_cursor)
 
-    ensure_bridge_running(updated.session_key)
+    _ensure_bridge_and_wait(updated.session_key, wait_seconds=1.0)
     wake_bridge(updated.session_key)
     return load_session(updated.session_key) or updated
 
@@ -1158,7 +1186,7 @@ def handle_join_thread(args: Dict[str, Any]) -> Any:
         s.reload_required = False
 
     update_session(sess.session_key, _switch_to_joined)
-    ensure_bridge_running(sess.session_key)
+    _ensure_bridge_and_wait(sess.session_key, wait_seconds=1.0)
 
     # Wait up to 15s for thread mount's ready line.
     deadline = time.time() + 15.0
@@ -1231,7 +1259,7 @@ def handle_resume_recording(args: Dict[str, Any]) -> Any:
     if sess.mode == "joined":
         raise DeltaError("Session is in `joined` mode; use `join_thread` to reconnect.")
     update_session(sess.session_key, lambda s: setattr(s, "mode", "recorded"))
-    pid = ensure_bridge_running(sess.session_key)
+    pid = _ensure_bridge_and_wait(sess.session_key, wait_seconds=1.0)
     wake_bridge(sess.session_key)
     return {
         "session_key": sess.session_key,
