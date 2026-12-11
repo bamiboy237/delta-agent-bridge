@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from . import MAX_APPEND_BATCH_BYTES, MAX_RECORD_BYTES
 from .cli import DeltaError
@@ -150,23 +150,24 @@ def enqueue_updates(
     return seqs
 
 
-def list_pending_files(session_key: str) -> List[Tuple[int, Path]]:
+def _pending_files(session_key: str) -> Iterator[Tuple[int, Path]]:
     outbox_dir = session_dir_for(session_key) / "outbox"
-    if not outbox_dir.is_dir():
-        return []
-    entries: List[Tuple[int, Path]] = []
     for item in outbox_dir.iterdir():
-        if not item.is_file() or item.is_symlink():
-            continue
         match = _OUTBOX_FILE_RE.match(item.name)
-        if match:
-            entries.append((int(match.group(1)), item))
-    entries.sort(key=lambda pair: pair[0])
-    return entries
+        if match and item.is_file() and not item.is_symlink():
+            yield int(match.group(1)), item
+
+
+def list_pending_files(session_key: str) -> List[Tuple[int, Path]]:
+    return sorted(_pending_files(session_key), key=lambda pair: pair[0])
+
+
+def has_pending_files(session_key: str) -> bool:
+    return next(_pending_files(session_key), None) is not None
 
 
 def pending_count(session_key: str) -> int:
-    return len(list_pending_files(session_key))
+    return sum(1 for _ in _pending_files(session_key))
 
 
 def pack_batch(

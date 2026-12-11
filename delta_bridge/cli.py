@@ -172,7 +172,12 @@ def run_delta(
 
         if proc.returncode == 0:
             break
-        if attempt < max_attempts - 1 and _is_transient_ipc_error(proc.stderr, proc.stdout):
+        disconnected_status = args[:2] == ["thread", "status"] and "disconnected" in (
+            proc.stderr + proc.stdout
+        ).lower()
+        if attempt < max_attempts - 1 and (
+            disconnected_status or _is_transient_ipc_error(proc.stderr, proc.stdout)
+        ):
             time.sleep(0.5 * (attempt + 1))
             continue
         raise _parse_cli_error(proc.returncode, proc.stdout, proc.stderr)

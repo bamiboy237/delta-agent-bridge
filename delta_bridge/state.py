@@ -140,6 +140,7 @@ class SessionState:
     superseded_turns: List[int] = field(default_factory=list)
     bridge_pid: Optional[int] = None
     last_activity_ts: float = field(default_factory=time.time)
+    ended: bool = False
     reload_required: bool = False
     last_error: Optional[str] = None
     delta_managed_checkout: bool = False
@@ -217,6 +218,7 @@ def get_or_create_session(
             if org_id and not state.org_id:
                 state.org_id = org_id
             state.last_activity_ts = time.time()
+            state.ended = False
         else:
             state = SessionState(
                 session_key=key,

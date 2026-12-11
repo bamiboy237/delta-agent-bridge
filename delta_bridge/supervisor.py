@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .config import data_dir, load_global_config
-from .outbox import list_pending_files
+from .outbox import has_pending_files
 from .state import atomic_write_json, is_pid_alive, list_sessions, locked_file, read_json
 
 
@@ -74,7 +74,6 @@ class BridgeSupervisor:
         self.root = paths["root"]
         self.lock_path = paths["lock"]
         self.info_path = paths["info"]
-        self.wake_path = paths["wake"]
         self.log_path = paths["log"]
         self.children: Dict[str, subprocess.Popen[Any]] = {}
         self.stop_event = threading.Event()
@@ -125,9 +124,10 @@ class BridgeSupervisor:
             if is_pid_alive(state.bridge_pid):
                 continue
 
-            pending = list_pending_files(state.session_key)
-            recent = (now - float(state.last_activity_ts or 0.0)) <= idle_limit
-            if not pending and not recent:
+            active = not state.ended and (
+                state.mode == "joined" or now - state.last_activity_ts <= idle_limit
+            )
+            if not active and not has_pending_files(state.session_key):
                 continue
 
             try:
@@ -170,13 +170,6 @@ class BridgeSupervisor:
             )
             self.log(f"supervisor started pid={os.getpid()} data_dir={self.root}")
 
-            last_wake_mtime = 0.0
-            try:
-                if self.wake_path.is_file():
-                    last_wake_mtime = self.wake_path.stat().st_mtime
-            except OSError:
-                pass
-
             try:
                 if once:
                     self.reconcile_once()
@@ -186,13 +179,6 @@ class BridgeSupervisor:
                     self.reconcile_once()
                     self.wake_event.wait(timeout=interval)
                     self.wake_event.clear()
-                    try:
-                        if self.wake_path.is_file():
-                            mtime = self.wake_path.stat().st_mtime
-                            if mtime != last_wake_mtime:
-                                last_wake_mtime = mtime
-                    except OSError:
-                        pass
             finally:
                 self._reap_children()
                 self._cleanup_info()
