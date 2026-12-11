@@ -10,7 +10,7 @@ from adapters.base import make_user_message
 from delta_bridge.bridge import ensure_bridge_running, flush_outbox_once, stop_bridge
 from delta_bridge.cli import DeltaError, check_contract, resolve_git_root
 from delta_bridge.config import load_global_config, resolve_organization, resolve_sync_mode
-from delta_bridge.outbox import enqueue_turn_start, enqueue_update, pending_count
+from delta_bridge.outbox import enqueue_turn_start, enqueue_update, has_pending_files
 from delta_bridge.participants import register_participant
 from delta_bridge.state import (
     SessionState,
@@ -105,6 +105,11 @@ def _clear_stale_turn(session_key: str, stale_seq: Optional[int]) -> Optional[Se
     return update_session(session_key, _clear)
 
 
+def _has_stale_turn(state: SessionState) -> bool:
+    seq = state.active_turn_seq
+    return seq is not None and (seq in state.superseded_turns or seq in state.fenced_turns)
+
+
 def _emit_idempotent_idle(state: SessionState) -> None:
     if state.active_turn_seq is None:
         return
@@ -142,6 +147,13 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not session_id:
         return {}
 
+    key = session_key_for(SOURCE, session_id)
+    if event == "PreToolUse":
+        state = load_session(key)
+        if state and state.mode != "disabled" and _has_stale_turn(state):
+            _clear_stale_turn(key, state.active_turn_seq)
+        return {}
+
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     transcript_path = (
         payload.get("transcript_path")
@@ -152,8 +164,6 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
     )
     repo_root = resolve_git_root(cwd)
     sync_mode = resolve_sync_mode(repo_root, global_cfg)
-    key = session_key_for(SOURCE, session_id)
-
     if event == "SessionStart":
         try:
             check_contract(cwd=cwd)
@@ -195,6 +205,8 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
     else:
         def _touch(s: SessionState) -> None:
             s.last_activity_ts = time.time()
+            if event in ("UserPromptSubmit", "PreModelRequest"):
+                s.ended = False
             if cwd:
                 s.cwd = cwd
             if transcript_path:
@@ -208,15 +220,19 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
         _flush_codex_transcript(state, global_cfg)
         latest = load_session(key) or state
         _emit_idempotent_idle(latest)
+        update_session(key, lambda s: setattr(s, "ended", True))
         wake_bridge(key)
+        if is_supervisor_alive():
+            if has_pending_files(key):
+                ensure_bridge_running(key)
+            return {}
         stop_bridge(key, wait_seconds=5.0)
         after_stop = load_session(key) or latest
         if (
             after_stop.thread_id
             and after_stop.mode not in ("paused", "disabled")
-            and not is_supervisor_alive()
             and not is_pid_alive(after_stop.bridge_pid)
-            and pending_count(key) > 0
+            and has_pending_files(key)
         ):
             flush_outbox_once(key, max_batches=3)
         return {}
@@ -224,14 +240,7 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
     if state.mode != "paused" and (state.sync_mode != "manual" or state.thread_id):
         ensure_bridge_running(key)
 
-    taken_over = (
-        state.active_turn_seq is not None
-        and (
-            state.active_turn_seq in state.superseded_turns
-            or state.active_turn_seq in state.fenced_turns
-        )
-    )
-    if taken_over:
+    if _has_stale_turn(state):
         state = _clear_stale_turn(key, state.active_turn_seq) or state
 
     if event in ("UserPromptSubmit", "PreModelRequest"):
@@ -277,9 +286,6 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
             }
         return {}
 
-    if event == "PreToolUse":
-        return {}
-
     if event == "PostToolUse":
         _flush_codex_transcript(state, global_cfg)
         wake_bridge(key)
@@ -295,7 +301,7 @@ def handle_hook(payload: Dict[str, Any]) -> Dict[str, Any]:
             and latest.mode not in ("paused", "disabled")
             and not is_supervisor_alive()
             and not is_pid_alive(latest.bridge_pid)
-            and pending_count(key) > 0
+            and has_pending_files(key)
         ):
             flush_outbox_once(key, max_batches=3)
         return {}

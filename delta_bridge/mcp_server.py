@@ -809,7 +809,7 @@ def handle_get_thread_prose(args: Dict[str, Any]) -> Any:
     bounded: List[Dict[str, Any]] = []
     used_chars = 0
     truncated = False
-    for entry in selected:
+    for entry in reversed(selected) if tail_count is not None else selected:
         entry_len = len(json.dumps(entry, ensure_ascii=False))
         if bounded and used_chars + entry_len > effective_limit:
             truncated = True
@@ -823,6 +823,8 @@ def handle_get_thread_prose(args: Dict[str, Any]) -> Any:
             break
         bounded.append(entry)
         used_chars += entry_len
+    if tail_count is not None:
+        bounded.reverse()
 
     return {
         "id": item.get("id") or thread,
@@ -1154,7 +1156,7 @@ def handle_join_thread(args: Dict[str, Any]) -> Any:
     )
     start_seq = extract_next_sequence(status_info)
 
-    # Clean mode transition: stop old bridge so old mount flushes and releases.
+    update_session(sess.session_key, lambda s: setattr(s, "mode", "paused"))
     stop_bridge(sess.session_key, wait_seconds=10.0)
 
     # Advance cursor to current EOF so NO private prior history leaks into joined thread.
@@ -1173,6 +1175,7 @@ def handle_join_thread(args: Dict[str, Any]) -> Any:
 
     def _switch_to_joined(s: SessionState) -> None:
         s.mode = "joined"
+        s.ended = False
         s.thread_id = canonical_id
         s.share_link = thread_input
         s.next_sequence = start_seq
@@ -1226,11 +1229,11 @@ def handle_join_thread(args: Dict[str, Any]) -> Any:
 
 def handle_leave_thread(args: Dict[str, Any]) -> Any:
     sess = _require_session(args)
-    stop_bridge(sess.session_key, wait_seconds=10.0)
     update_session(
         sess.session_key,
         lambda s: (setattr(s, "mode", "paused"), setattr(s, "active_turn_seq", None)),
     )
+    stop_bridge(sess.session_key, wait_seconds=10.0)
     return {
         "session_key": sess.session_key,
         "mode": "paused",
@@ -1244,8 +1247,8 @@ def handle_pause_recording(args: Dict[str, Any]) -> Any:
     if sess.mode == "joined":
         raise DeltaError("Cannot pause a joined thread session; use `leave_thread` instead.")
     remaining = _wait_for_outbox_drain(sess.session_key, timeout_seconds=5.0)
-    stop_bridge(sess.session_key, wait_seconds=10.0)
     update_session(sess.session_key, lambda s: setattr(s, "mode", "paused"))
+    stop_bridge(sess.session_key, wait_seconds=10.0)
     return {
         "session_key": sess.session_key,
         "mode": "paused",
@@ -1258,7 +1261,7 @@ def handle_resume_recording(args: Dict[str, Any]) -> Any:
     sess = _require_session(args)
     if sess.mode == "joined":
         raise DeltaError("Session is in `joined` mode; use `join_thread` to reconnect.")
-    update_session(sess.session_key, lambda s: setattr(s, "mode", "recorded"))
+    update_session(sess.session_key, lambda s: (setattr(s, "mode", "recorded"), setattr(s, "ended", False)))
     pid = _ensure_bridge_and_wait(sess.session_key, wait_seconds=1.0)
     wake_bridge(sess.session_key)
     return {
