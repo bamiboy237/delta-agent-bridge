@@ -754,7 +754,7 @@ class BridgeCoordinator:
 
 
 def spawn_bridge_process(session_key: str) -> subprocess.Popen[Any]:
-    """Spawn `bin/delta-bridge` directly for `session_key` and record its PID."""
+    """Spawn the worker; it publishes its PID after installing its signal handlers."""
     repo_root = Path(__file__).resolve().parent.parent
     bridge_bin = repo_root / "bin" / "delta-bridge"
     sdir = session_dir_for(session_key)
@@ -764,7 +764,7 @@ def spawn_bridge_process(session_key: str) -> subprocess.Popen[Any]:
 
     log_path = sdir / "bridge.log"
     with log_path.open("a", encoding="utf-8") as log_handle:
-        proc = subprocess.Popen(
+        return subprocess.Popen(
             [sys.executable, str(bridge_bin), "--session-key", session_key],
             cwd=str(repo_root),
             env=env,
@@ -773,8 +773,6 @@ def spawn_bridge_process(session_key: str) -> subprocess.Popen[Any]:
             stderr=log_handle,
             start_new_session=True,
         )
-    update_session(session_key, lambda s: setattr(s, "bridge_pid", proc.pid))
-    return proc
 
 
 def ensure_bridge_running(

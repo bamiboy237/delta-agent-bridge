@@ -142,6 +142,13 @@ class TestBridgeRecovery(unittest.TestCase):
             resumed = BridgeSupervisor().reconcile_once()
         self.assertEqual(set(resumed), {joined.session_key, closing.session_key})
 
+    def test_spawn_does_not_publish_pid_before_worker_handles_wake_signals(self) -> None:
+        state = self.session("starting", mode="joined")
+        child = MagicMock(pid=1234)
+        with patch.object(bridge.subprocess, "Popen", return_value=child):
+            self.assertIs(bridge.spawn_bridge_process(state.session_key), child)
+        self.assertIsNone(load_session(state.session_key).bridge_pid)
+
     def test_codex_close_preserves_the_join_for_native_resume(self) -> None:
         state = self.session("codex-life", mode="joined")
         payload = {"session_id": state.external_id, "cwd": str(self.root)}
