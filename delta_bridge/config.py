@@ -20,14 +20,15 @@ VALID_SYNC_MODES = ("private", "team", "manual")
 VALID_RECORD_DETAILS = ("compact", "full")
 
 
-def data_dir() -> Path:
+def data_dir(*, create: bool = True) -> Path:
     """Resolve persistent plugin state directory."""
     raw = (
         os.environ.get("DELTA_BRIDGE_DATA")
         or os.path.expanduser("~/.local/state/delta-agent-bridge")
     )
     path = Path(os.path.expanduser(raw))
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 

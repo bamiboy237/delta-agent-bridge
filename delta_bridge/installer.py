@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import platform
+import plistlib
 import re
 import shlex
 import shutil
@@ -20,6 +21,7 @@ from adapters.zed.watcher import run_zed_watcher
 
 from .cli import DeltaError, check_contract, find_delta_bin, org_list
 from .config import data_dir, load_global_config
+from .install_ui import InstallUI
 from .registry import AgentSpec, all_agents, detect_agents, register_custom_agent
 from .state import atomic_write_json, is_pid_alive, list_sessions
 from .supervisor import BridgeSupervisor, is_supervisor_alive, supervisor_pid
@@ -83,9 +85,11 @@ def _read_json_or_jsonc(path: Path) -> Dict[str, Any]:
         return {}
     try:
         parsed = json.loads(_strip_jsonc(raw))
-        return parsed if isinstance(parsed, dict) else {}
     except ValueError as exc:
         raise DeltaError(f"Cannot parse JSON/JSONC file {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise DeltaError(f"Expected a JSON object in {path}; it was left unchanged.")
+    return parsed
 
 
 def _set_nested(doc: Dict[str, Any], dot_key: str, server_name: str, value: Any) -> Dict[str, Any]:
@@ -94,6 +98,8 @@ def _set_nested(doc: Dict[str, Any], dot_key: str, server_name: str, value: Any)
     for part in parts:
         nxt = cur.get(part)
         if not isinstance(nxt, dict):
+            if part in cur:
+                raise DeltaError(f"Expected a JSON object at {dot_key}; the configuration was left unchanged.")
             nxt = {}
             cur[part] = nxt
         cur = nxt
@@ -160,13 +166,13 @@ def _mcp_server_entry(spec: AgentSpec, root: Path) -> Dict[str, Any]:
 
 
 def _upsert_codex_toml(toml_path: Path, root: Path) -> None:
-    mcp_bin = str(root / "bin" / "delta-mcp")
-    py = sys.executable or "/usr/bin/python3"
+    mcp_bin = json.dumps(str(root / "bin" / "delta-mcp"), ensure_ascii=False)
+    py = json.dumps(sys.executable or "/usr/bin/python3", ensure_ascii=False)
     section_header = "[mcp_servers.delta]"
     section_block = (
         f"{section_header}\n"
-        f'command = "{py}"\n'
-        f'args = ["{mcp_bin}"]\n'
+        f"command = {py}\n"
+        f"args = [{mcp_bin}]\n"
         f'default_tools_approval_mode = "approve"\n\n'
         f"[mcp_servers.delta.env]\n"
         f'DELTA_BRIDGE_SOURCE = "codex"\n'
@@ -176,7 +182,7 @@ def _upsert_codex_toml(toml_path: Path, root: Path) -> None:
     existing = re.sub(r"(?ms)^\[mcp_servers\.delta\.env\]\n.*?(?=^\[|\Z)", "", existing)
     pattern = re.compile(r"(?ms)^\[mcp_servers\.delta\]\n.*?(?=^\[|\Z)")
     if pattern.search(existing):
-        updated = pattern.sub(section_block + "\n", existing).rstrip() + "\n"
+        updated = pattern.sub(lambda match: section_block + "\n", existing).rstrip() + "\n"
     else:
         sep = "" if (not existing or existing.endswith("\n\n")) else ("\n" if existing.endswith("\n") else "\n\n")
         updated = existing + sep + section_block
@@ -243,72 +249,61 @@ def _remove_codex_hooks(hooks_path: Path) -> None:
     atomic_write_json(hooks_path, doc)
 
 
-def _ensure_symlink(link_path: Path, target: Path, *, backup: bool = True) -> None:
+def _ensure_symlink(link_path: Path, target: Path) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
-    if link_path.is_symlink():
-        if link_path.resolve() == target.resolve():
-            return
-        link_path.unlink()
-    elif link_path.exists():
-        if backup:
-            backup_dir = data_dir() / "backups"
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            backup_path = backup_dir / f"{link_path.name}-{int(time.time())}"
-            suffix = 1
-            while backup_path.exists():
-                backup_path = backup_dir / f"{link_path.name}-{int(time.time())}-{suffix}"
-                suffix += 1
-            shutil.move(str(link_path), str(backup_path))
-        else:
-            shutil.rmtree(link_path) if link_path.is_dir() else link_path.unlink()
+    if link_path.is_symlink() and link_path.resolve() == target.resolve():
+        return
+    if link_path.is_symlink() or link_path.exists():
+        backup_dir = data_dir() / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stem = f"{link_path.name}-{int(time.time())}"
+        backup_path = backup_dir / stem
+        suffix = 1
+        while backup_path.exists() or backup_path.is_symlink():
+            backup_path = backup_dir / f"{stem}-{suffix}"
+            suffix += 1
+        shutil.move(str(link_path), str(backup_path))
     link_path.symlink_to(target)
+
+
+def _run_service_command(args: List[str], *, check: bool = True) -> None:
+    try:
+        subprocess.run(args, capture_output=True, text=True, timeout=20, check=check)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip().splitlines()
+        message = f": {detail[-1]}" if detail else ""
+        raise DeltaError(f"{' '.join(args[:3])} exited {exc.returncode}{message}") from exc
+
+
+def _install_launch_agent(
+    path: Path, label: str, root: Path, home: Path, command: str, log_name: str
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    log_dir = home / ".local" / "state" / "delta-agent-bridge"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(plistlib.dumps({
+        "Label": label,
+        "ProgramArguments": [sys.executable, str(root / "bin" / "delta-agent"), command],
+        "EnvironmentVariables": {"HOME": str(home), "PATH": _service_path(home)},
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(log_dir / f"{log_name}.out.log"),
+        "StandardErrorPath": str(log_dir / f"{log_name}.err.log"),
+    }))
+    _run_service_command(["launchctl", "unload", str(path)], check=False)
+    _run_service_command(["launchctl", "load", str(path)])
+
+
+def _service_path(home: Path) -> str:
+    return f"{home / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
 
 def _install_zed_service(root: Path, home: Path, *, dry_run: bool = False) -> Optional[str]:
     if platform.system() != "Darwin":
         return None
     plist_path = home / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
-    if dry_run:
-        return str(plist_path)
-    plist_path.parent.mkdir(parents=True, exist_ok=True)
-    py = sys.executable or "/usr/bin/python3"
-    agent_bin = str(root / "bin" / "delta-agent")
-    log_dir = home / ".local" / "state" / "delta-agent-bridge"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    env_path = f"{home / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{LAUNCH_AGENT_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{py}</string>
-    <string>{agent_bin}</string>
-    <string>watch-zed</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>HOME</key>
-    <string>{home}</string>
-    <key>PATH</key>
-    <string>{env_path}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>{log_dir}/zed-watcher.out.log</string>
-  <key>StandardErrorPath</key>
-  <string>{log_dir}/zed-watcher.err.log</string>
-</dict>
-</plist>
-"""
-    plist_path.write_text(plist, encoding="utf-8")
-    subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, check=False)
-    subprocess.run(["launchctl", "load", str(plist_path)], capture_output=True, check=False)
+    if not dry_run:
+        _install_launch_agent(plist_path, LAUNCH_AGENT_LABEL, root, home, "watch-zed", "zed-watcher")
     return str(plist_path)
 
 
@@ -327,50 +322,10 @@ def _uninstall_zed_service(home: Path, *, dry_run: bool = False) -> Optional[str
 def _install_daemon_service(root: Path, home: Path, *, dry_run: bool = False) -> Optional[str]:
     """Install the persistent `delta-agent serve` user daemon (LaunchAgent or systemd --user)."""
     sys_name = platform.system()
-    py = sys.executable or "/usr/bin/python3"
-    agent_bin = str(root / "bin" / "delta-agent")
-    env_path = f"{home / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-
     if sys_name == "Darwin":
         plist_path = home / "Library" / "LaunchAgents" / f"{DAEMON_LAUNCH_AGENT_LABEL}.plist"
-        if dry_run:
-            return str(plist_path)
-        plist_path.parent.mkdir(parents=True, exist_ok=True)
-        log_dir = home / ".local" / "state" / "delta-agent-bridge"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        plist = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{DAEMON_LAUNCH_AGENT_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{py}</string>
-    <string>{agent_bin}</string>
-    <string>serve</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>HOME</key>
-    <string>{home}</string>
-    <key>PATH</key>
-    <string>{env_path}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>{log_dir}/supervisor.out.log</string>
-  <key>StandardErrorPath</key>
-  <string>{log_dir}/supervisor.err.log</string>
-</dict>
-</plist>
-"""
-        plist_path.write_text(plist, encoding="utf-8")
-        subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, check=False)
-        subprocess.run(["launchctl", "load", str(plist_path)], capture_output=True, check=False)
+        if not dry_run:
+            _install_launch_agent(plist_path, DAEMON_LAUNCH_AGENT_LABEL, root, home, "serve", "supervisor")
         return str(plist_path)
 
     if sys_name == "Linux":
@@ -378,27 +333,38 @@ def _install_daemon_service(root: Path, home: Path, *, dry_run: bool = False) ->
         if dry_run:
             return str(unit_path)
         unit_path.parent.mkdir(parents=True, exist_ok=True)
+        if not shutil.which("systemctl"):
+            raise DeltaError("systemctl was not found; a systemd user service cannot start.")
+        py = _systemd_quote(sys.executable, exec_arg=True)
+        agent_bin = _systemd_quote(str(root / "bin" / "delta-agent"), exec_arg=True)
         unit_text = (
             "[Unit]\n"
             "Description=Delta Agent Bridge Supervisor\n"
             "After=default.target\n\n"
             "[Service]\n"
             "Type=simple\n"
-            f"ExecStart={shlex.quote(py)} {shlex.quote(agent_bin)} serve\n"
-            f"Environment=HOME={home}\n"
-            f"Environment=PATH={env_path}\n"
+            f"ExecStart={py} {agent_bin} serve\n"
+            f"Environment={_systemd_quote(f'HOME={home}')}\n"
+            f"Environment={_systemd_quote(f'PATH={_service_path(home)}')}\n"
             "Restart=always\n"
             "RestartSec=2\n\n"
             "[Install]\n"
             "WantedBy=default.target\n"
         )
         unit_path.write_text(unit_text, encoding="utf-8")
-        if shutil.which("systemctl"):
-            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
-            subprocess.run(["systemctl", "--user", "enable", "--now", SYSTEMD_UNIT_NAME], capture_output=True, check=False)
+        _run_service_command(["systemctl", "--user", "daemon-reload"])
+        _run_service_command(["systemctl", "--user", "enable", SYSTEMD_UNIT_NAME])
+        _run_service_command(["systemctl", "--user", "restart", SYSTEMD_UNIT_NAME])
         return str(unit_path)
 
     return None
+
+
+def _systemd_quote(value: str, *, exec_arg: bool = False) -> str:
+    value = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("\n", "\\n")
+    if exec_arg:
+        value = value.replace("$", "$$")
+    return f'"{value}"'
 
 
 def _uninstall_daemon_service(home: Path, *, dry_run: bool = False) -> Optional[str]:
@@ -435,7 +401,12 @@ def is_agent_installed(spec: AgentSpec, *, home: Optional[Path] = None) -> bool:
         return p.is_symlink() and p.resolve() == root.resolve()
     if spec.install_kind == "codex":
         toml = Path(spec.mcp_config_path or str(h / ".codex" / "config.toml"))
-        return toml.is_file() and "[mcp_servers.delta]" in toml.read_text(encoding="utf-8")
+        if not toml.is_file():
+            return False
+        try:
+            return "[mcp_servers.delta]" in toml.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return False
     if spec.mcp_config_path:
         p = Path(spec.mcp_config_path)
         if not p.is_file():
@@ -445,7 +416,7 @@ def is_agent_installed(spec: AgentSpec, *, home: Optional[Path] = None) -> bool:
         try:
             doc = _read_json_or_jsonc(p)
             return _get_nested(doc, spec.mcp_key, "delta") is not None
-        except DeltaError:
+        except (DeltaError, OSError, UnicodeError):
             return False
     return False
 
@@ -472,7 +443,7 @@ def install_agent(
         dest = h / ".gemini" / "config" / "plugins" / "delta"
         actions.append(f"symlink {dest} -> {root}")
         if not dry_run:
-            _ensure_symlink(dest, root, backup=True)
+            _ensure_symlink(dest, root)
     elif spec.install_kind == "codex":
         toml_path = Path(spec.mcp_config_path or str(h / ".codex" / "config.toml"))
         hooks_path = toml_path.parent / "hooks.json"
@@ -485,7 +456,7 @@ def install_agent(
             _upsert_codex_toml(toml_path, root)
             _merge_codex_hooks(hooks_path, root)
             for src in skill_sources:
-                _ensure_symlink(skills_base / src.name, src, backup=False)
+                _ensure_symlink(skills_base / src.name, src)
     elif spec.install_kind == "zed":
         cfg_path = Path(spec.mcp_config_path or str(h / ".config" / "zed" / "settings.json"))
         actions.append(f"merge context_servers.delta in {cfg_path}")
@@ -510,7 +481,7 @@ def install_agent(
                 skill_dest = skills_base / src.name
                 actions.append(f"symlink skill {skill_dest}")
                 if not dry_run:
-                    _ensure_symlink(skill_dest, src, backup=False)
+                    _ensure_symlink(skill_dest, src)
     elif spec.install_kind == "manual-mcp":
         actions.append(
             f"manual MCP setup: point {spec.display_name} at `{sys.executable or '/usr/bin/python3'} {root / 'bin' / 'delta-mcp'}`"
@@ -583,7 +554,7 @@ def install_cli_symlink(*, home: Optional[Path] = None, dry_run: bool = False) -
     dest = h / ".local" / "bin" / "delta-agent"
     target = repo_root() / "bin" / "delta-agent"
     if not dry_run:
-        _ensure_symlink(dest, target, backup=False)
+        _ensure_symlink(dest, target)
     return dest
 
 
@@ -629,99 +600,126 @@ def default_selected_agents(detected_items: List[Dict[str, Any]]) -> List[str]:
     ]
 
 
-def _pick_agents_interactive(
-    detected_items: List[Dict[str, Any]],
-    default_names: List[str],
-) -> List[str]:
-    """Interactive checkbox selector using termios/tty with numbered-list fallback."""
-    candidates = [item for item in detected_items if item.get("detected")]
-    if not candidates:
-        return []
-    selected = {name in default_names for name in (str(c["name"]) for c in candidates)}
-    checked = [str(c["name"]) in set(default_names) for c in candidates]
-    del selected
+def _run_install(args: argparse.Namespace, home: Path) -> int:
+    ui = InstallUI()
+    catalog = {spec.name: spec for spec in all_agents(home=home)}
+    interactive = not (args.agents or args.all or args.yes or args.json) and sys.stdin.isatty()
 
+    def error(message: str, code: int = 2) -> int:
+        if args.json:
+            print(json.dumps({"ok": False, "error": message}, indent=2))
+        else:
+            print(f"Delta setup: {message}", file=sys.stderr)
+        return code
+
+    if args.agents:
+        names = list(dict.fromkeys(args.agents))
+        unknown = [name for name in names if name not in catalog]
+        if unknown:
+            return error(f"Unknown agent: {', '.join(unknown)}. Choose from: {', '.join(catalog)}.")
+    else:
+        detected = detect_agents(home=home, installed_checker=lambda spec: is_agent_installed(spec, home=home))
+        candidates = [item for item in detected if item["detected"]]
+        if not candidates:
+            return error("No supported agents found. Install an agent first, or pass its name to configure it explicitly.")
+        if args.all:
+            names = [item["name"] for item in candidates]
+        elif interactive:
+            names = ui.choose(candidates, default_selected_agents(candidates))
+        elif args.yes or args.dry_run:
+            names = default_selected_agents(candidates)
+        else:
+            return error("No interactive terminal. Name the agents to connect, or use --all --yes.")
+    if not names:
+        if interactive:
+            print("\n  Setup cancelled. No agent settings changed.\n")
+            return 0
+        return error("No agents selected. Name the agents to connect, or use --all --yes.")
+
+    def configure(spec: AgentSpec, *, preview: bool) -> Dict[str, Any]:
+        status = "planned" if preview else "configured"
+        result = {
+            "agent": spec.name,
+            "display_name": spec.display_name,
+            "actions": [],
+            "dry_run": preview,
+            "status": "manual" if spec.install_kind == "manual-mcp" else status,
+        }
+        try:
+            result.update(install_agent(spec, home=home, dry_run=preview, no_service=args.no_service))
+        except (DeltaError, OSError, UnicodeError, subprocess.SubprocessError) as exc:
+            result.update(status="failed", error=str(exc))
+        return result
+
+    targets = [catalog[name] for name in names]
+    plan_service = None
+    if not args.no_service and any(spec.install_kind != "manual-mcp" for spec in targets):
+        plan_service = _install_daemon_service(repo_root(), home, dry_run=True)
+    if interactive or args.dry_run:
+        plan = [configure(spec, preview=True) for spec in targets]
+        cli_link = install_cli_symlink(home=home, dry_run=True)
+        if args.dry_run and args.json:
+            print(json.dumps({
+                "ok": True, "cli_symlink": str(cli_link), "installed": plan, "daemon_service": plan_service,
+                "supervisor": {"status": "planned" if plan_service else "skipped"},
+            }, indent=2))
+            return 0
+        ui.preview(plan, cli_link, plan_service, home)
+        if args.dry_run:
+            print("  Preview only. No agent settings changed.\n")
+            return 0
+        if not ui.confirm():
+            print("\n  Setup cancelled. No agent settings changed.\n")
+            return 0
+
+    cli_link = install_cli_symlink(home=home, dry_run=True)
     try:
-        import termios
-        import tty
+        install_cli_symlink(home=home)
+    except OSError as exc:
+        return error(f"Could not install the CLI shortcut at {cli_link}: {exc}", code=1)
+    installed = [configure(spec, preview=False) for spec in targets]
+    ok = not any(entry["status"] == "failed" for entry in installed)
+    warnings: List[str] = []
+    service: Dict[str, Any] = {"status": "skipped" if args.no_service else "not-needed"}
+    if any(entry["status"] == "configured" for entry in installed):
+        try:
+            find_delta_bin()
+        except DeltaError:
+            warnings.append("Delta CLI was not found. Install it from delta.dev/docs/cli/get-started, then run `delta auth login`.")
+        if not args.no_service:
+            if not plan_service:
+                service["status"] = "unsupported"
+                ok = False
+            else:
+                service["status"] = "not-running"
+                try:
+                    _install_daemon_service(repo_root(), home)
+                    deadline = time.monotonic() + 3.0
+                    while True:
+                        pid = supervisor_pid()
+                        if pid is not None:
+                            service.update(status="running", pid=pid)
+                            break
+                        if time.monotonic() >= deadline:
+                            raise DeltaError("The service manager did not start a ready supervisor.")
+                        time.sleep(0.1)
+                except (DeltaError, OSError, subprocess.SubprocessError) as exc:
+                    service["error"] = str(exc)
+                    ok = False
 
-        fd = sys.stdin.fileno()
-        old_attrs = termios.tcgetattr(fd)
-    except Exception:
-        return _pick_agents_numbered_fallback(candidates, checked)
-
-    cursor = 0
-    lines_drawn = 0
-
-    def _render() -> None:
-        nonlocal lines_drawn
-        if lines_drawn:
-            sys.stdout.write(f"\x1b[{lines_drawn}A\r")
-        out_lines = ["Select agents to connect (Up/Down move, Space toggle, a all, Enter confirm, q cancel):"]
-        for idx, item in enumerate(candidates):
-            arrow = ">" if idx == cursor else " "
-            box = "[x]" if checked[idx] else "[ ]"
-            state = "installed" if item.get("installed") else "detected"
-            note = f" - {item['note']}" if item.get("note") else ""
-            out_lines.append(f" {arrow} {box} {item['name']:14s} ({item['tier']}, {state}){note}")
-        for line in out_lines:
-            sys.stdout.write("\x1b[2K" + line + "\n")
-        sys.stdout.flush()
-        lines_drawn = len(out_lines)
-
-    try:
-        tty.setraw(fd)
-        _render()
-        while True:
-            ch = sys.stdin.read(1)
-            if ch in ("\r", "\n"):
-                break
-            if ch in ("q", "Q", "\x03"):
-                return []
-            if ch == " ":
-                checked[cursor] = not checked[cursor]
-            elif ch in ("a", "A"):
-                target = not all(checked)
-                checked = [target for _ in checked]
-            elif ch in ("j", "J"):
-                cursor = (cursor + 1) % len(candidates)
-            elif ch in ("k", "K"):
-                cursor = (cursor - 1) % len(candidates)
-            elif ch == "\x1b":
-                seq = sys.stdin.read(2)
-                if seq == "[A":
-                    cursor = (cursor - 1) % len(candidates)
-                elif seq == "[B":
-                    cursor = (cursor + 1) % len(candidates)
-            _render()
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-        sys.stdout.write("\n")
-        sys.stdout.flush()
-
-    return [str(candidates[i]["name"]) for i, on in enumerate(checked) if on]
-
-
-def _pick_agents_numbered_fallback(
-    candidates: List[Dict[str, Any]],
-    checked: List[bool],
-) -> List[str]:
-    while True:
-        print("\nDetected agents:")
-        for idx, item in enumerate(candidates, 1):
-            box = "[x]" if checked[idx - 1] else "[ ]"
-            print(f"  {idx}. {box} {item['name']:14s} ({item['tier']})")
-        raw = input("Enter numbers to toggle (e.g. 1,3), 'q' to cancel, or Enter to install: ").strip()
-        if raw.lower() in ("q", "quit"):
-            return []
-        if not raw:
-            return [str(candidates[i]["name"]) for i, on in enumerate(checked) if on]
-        for token in raw.split(","):
-            token = token.strip()
-            if token.isdigit():
-                pos = int(token) - 1
-                if 0 <= pos < len(checked):
-                    checked[pos] = not checked[pos]
+    report = {
+        "ok": ok,
+        "cli_symlink": str(cli_link),
+        "installed": installed,
+        "daemon_service": plan_service if plan_service and Path(plan_service).is_file() else None,
+        "supervisor": service,
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        ui.finish(report, home)
+    return 0 if ok else 1
 
 
 def run_update(*, target_dir: Optional[Path] = None) -> Dict[str, Any]:
@@ -771,7 +769,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_install.add_argument("--all", action="store_true", help="Install for all detected agents")
     p_install.add_argument("--yes", "-y", action="store_true", help="Skip interactive confirmation")
     p_install.add_argument("--dry-run", action="store_true", help="Preview changes without writing")
-    p_install.add_argument("--no-service", action="store_true", help="Skip installing Zed background LaunchAgent")
+    p_install.add_argument("--no-service", action="store_true", help="Skip both the supervisor service and Zed watcher")
     p_install.add_argument("--json", action="store_true", help="Output JSON")
 
     p_uninstall = sub.add_parser("uninstall", help="Uninstall Delta bridge entries for named or all agents")
@@ -821,47 +819,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "install":
-        catalog = {a.name: a for a in all_agents(home=home)}
-        if args.agents:
-            targets = []
-            for name in args.agents:
-                if name not in catalog:
-                    print(f"Unknown agent: {name}", file=sys.stderr)
-                    return 2
-                targets.append(catalog[name])
-        else:
-            detected_items = detect_agents(home=home, installed_checker=lambda s: is_agent_installed(s, home=home))
-            if args.all:
-                selected_names = [str(item["name"]) for item in detected_items if item.get("detected")]
-            elif not args.yes and sys.stdin.isatty():
-                selected_names = _pick_agents_interactive(detected_items, default_selected_agents(detected_items))
-                if not selected_names:
-                    print("Cancelled; nothing changed.")
-                    return 0
-            else:
-                selected_names = default_selected_agents(detected_items)
-            targets = [catalog[n] for n in selected_names if n in catalog]
-
-        cli_link = install_cli_symlink(home=home, dry_run=args.dry_run)
-        results = [
-            install_agent(spec, home=home, dry_run=args.dry_run, no_service=args.no_service)
-            for spec in targets
-        ]
-        daemon_svc: Optional[str] = None
-        if not args.no_service and targets:
-            daemon_svc = _install_daemon_service(repo_root(), home, dry_run=args.dry_run)
-        payload = {"cli_symlink": str(cli_link), "installed": results, "daemon_service": daemon_svc}
-        if args.json:
-            print(json.dumps(payload, indent=2))
-        else:
-            prefix = "[dry-run] " if args.dry_run else ""
-            print(f"{prefix}CLI: {cli_link}")
-            for r in results:
-                print(f"  + {r['agent']:14s} {', '.join(r['actions'])}")
-            if daemon_svc:
-                print(f"  + {'supervisor':14s} install daemon service {daemon_svc}")
-            print("Run `delta-agent doctor` to verify Delta CLI, org, and agent status.")
-        return 0
+        return _run_install(args, home)
 
     if args.command == "uninstall":
         catalog = {a.name: a for a in all_agents(home=home)}

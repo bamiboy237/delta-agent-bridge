@@ -10,6 +10,8 @@ Supports macOS and Linux (`launchd` / `systemd --user` supervisor daemon). Requi
 curl -fsSL https://raw.githubusercontent.com/bamiboy237/delta-agent-bridge/main/install.sh | sh
 ```
 
+In a terminal, Delta detects your agents, shows which are already connected, and lets you choose which to configure. Review the changes before applying them. The summary reports agent configuration and supervisor status separately. Reopen the selected agents afterward, then use `/delta` when you're ready to record or join a thread.
+
 Non-interactive:
 
 ```sh
@@ -19,6 +21,8 @@ curl -fsSL https://raw.githubusercontent.com/bamiboy237/delta-agent-bridge/main/
 # All detected agents
 curl -fsSL https://raw.githubusercontent.com/bamiboy237/delta-agent-bridge/main/install.sh | sh -s -- --all --yes
 ```
+
+Use `delta-agent install --dry-run` to preview changes or add `--json` for machine-readable output. Use `--no-service` when you want to manage the supervisor yourself with `delta-agent serve`. If service startup fails, run `delta-agent doctor` to check what's configured and what's running.
 
 ## Agents
 
