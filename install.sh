@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export PYTHONDONTWRITEBYTECODE=1
 
 REPO_URL="${DELTA_AGENT_BRIDGE_REPO:-https://github.com/bamiboy237/delta-agent-bridge.git}"
 INSTALL_DIR="${DELTA_AGENT_BRIDGE_HOME:-$HOME/.local/share/delta-agent-bridge}"
@@ -24,28 +25,18 @@ if [ -x "$SCRIPT_DIR/bin/delta-agent" ]; then
   TARGET_DIR="$SCRIPT_DIR"
 else
   if [ -d "$INSTALL_DIR/.git" ]; then
-    git -C "$INSTALL_DIR" pull --ff-only >/dev/null 2>&1 || true
+    if ! git -C "$INSTALL_DIR" pull --ff-only --quiet; then
+      printf 'Could not update Delta Agent Bridge; using the existing checkout.\n' >&2
+    fi
   else
     mkdir -p "$(dirname -- "$INSTALL_DIR")"
-    git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+    git clone --quiet --depth 1 "$REPO_URL" "$INSTALL_DIR"
   fi
   TARGET_DIR="$INSTALL_DIR"
 fi
 
-USE_TTY=0
-if [ ! -t 0 ] && [ "$#" -eq 0 ] && [ -r /dev/tty ]; then
-  USE_TTY=1
+if [ ! -t 0 ] && [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
+  exec "$TARGET_DIR/bin/delta-agent" install "$@" </dev/tty
 fi
 
-if [ "$USE_TTY" -eq 1 ]; then
-  "$TARGET_DIR/bin/delta-agent" install "$@" </dev/tty
-else
-  "$TARGET_DIR/bin/delta-agent" install "$@"
-fi
-
-case ":${PATH:-}:" in
-  *":$HOME/.local/bin:"*) ;;
-  *)
-    printf '\nAdd ~/.local/bin to your PATH:\n  export PATH="$HOME/.local/bin:$PATH"\n'
-    ;;
-esac
+exec "$TARGET_DIR/bin/delta-agent" install "$@"

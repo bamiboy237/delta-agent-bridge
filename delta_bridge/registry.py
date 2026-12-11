@@ -34,6 +34,7 @@ class AgentSpec:
 
 def builtin_agents(home: Optional[Path] = None) -> List[AgentSpec]:
     h = home or Path.home()
+    codex_home = Path(os.environ["CODEX_HOME"]).expanduser() if os.environ.get("CODEX_HOME") else h / ".codex"
     return [
         AgentSpec(
             name="antigravity",
@@ -43,7 +44,12 @@ def builtin_agents(home: Optional[Path] = None) -> List[AgentSpec]:
             mcp_config_path=str(h / ".gemini" / "config" / "plugins" / "delta"),
             skills_dir=str(h / ".gemini" / "config" / "plugins" / "delta" / "skills"),
             source="antigravity",
-            detect_paths=[str(h / ".gemini" / "config"), str(h / ".gemini" / "antigravity")],
+            detect_paths=[
+                str(h / ".gemini" / "antigravity"),
+                str(h / ".gemini" / "config" / "plugins" / "delta"),
+                "/Applications/Antigravity.app",
+                str(h / "Applications" / "Antigravity.app"),
+            ],
             detect_bins=["agy"],
         ),
         AgentSpec(
@@ -51,13 +57,13 @@ def builtin_agents(home: Optional[Path] = None) -> List[AgentSpec]:
             display_name="OpenAI Codex CLI",
             tier="full-hooks",
             install_kind="codex",
-            mcp_config_path=str(h / ".codex" / "config.toml"),
+            mcp_config_path=str(codex_home / "config.toml"),
             mcp_key="mcp_servers",
             config_format="toml",
-            skills_dir=str(h / ".codex" / "skills"),
-            transcript_glob=str(h / ".codex" / "sessions" / "**" / "*.jsonl"),
+            skills_dir=str(codex_home / "skills"),
+            transcript_glob=str(codex_home / "sessions" / "**" / "*.jsonl"),
             source="codex",
-            detect_paths=[str(h / ".codex")],
+            detect_paths=[str(codex_home)],
             detect_bins=["codex"],
         ),
         AgentSpec(
@@ -147,7 +153,7 @@ def builtin_agents(home: Optional[Path] = None) -> List[AgentSpec]:
 
 
 def registry_path() -> Path:
-    return data_dir() / "registry.json"
+    return data_dir(create=False) / "registry.json"
 
 
 def load_custom_agents() -> List[AgentSpec]:
